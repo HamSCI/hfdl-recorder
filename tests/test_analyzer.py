@@ -280,3 +280,50 @@ def test_real_riverhead_weak_refused():
     # dumphfdl could not decode frame 2550 either.
     a = _real("4-8912-2550.npz")
     assert not a.found and a.reason == "no_peak"
+
+
+# --- refuse_ambiguous=False and v2_view -------------------------------------
+
+def _near_echo():
+    return w.synth_squitter(FS, 0.0101, snr_db=20, paths=[(0.0, 1.0), (0.0025, 0.9)],
+                            rng=np.random.default_rng(5))
+
+
+def _two_bursts():
+    return (w.synth_squitter(FS, 0.005, snr_db=30, rng=np.random.default_rng(4))
+            + w.synth_squitter(FS, 0.405, snr_db=30, rng=np.random.default_rng(6)))
+
+
+def _two_path_window():
+    return w.synth_squitter(FS, 0.0101, snr_db=20, paths=[(0.0, 1.0), (0.0025, 0.6)],
+                            rng=np.random.default_rng(5))
+
+
+def _clean_window():
+    return w.synth_squitter(FS, 0.01234, snr_db=20, rng=np.random.default_rng(11))
+
+
+@pytest.mark.parametrize("make", [_near_echo, _two_bursts, _two_path_window, _clean_window])
+def test_v2_view_matches_default(make):
+    x = make()
+    got = an.v2_view(_time(x, refuse_ambiguous=False))
+    want = _time(x)
+    for f in an.Arrival.__dataclass_fields__:
+        g, v = getattr(got, f), getattr(want, f)
+        if isinstance(v, float) and np.isnan(v):
+            assert isinstance(g, float) and np.isnan(g), f
+        else:
+            assert g == v, f
+
+
+def test_near_ambiguity_flagged_not_refused():
+    a = _time(_near_echo(), refuse_ambiguous=False)
+    assert a.found, a.reason
+    assert "ambiguous_near" in a.flags.split(",")
+    assert "ambiguous_far" not in a.flags.split(",")
+
+
+def test_far_ambiguity_flagged_not_refused():
+    a = _time(_two_bursts(), refuse_ambiguous=False)
+    assert a.found, a.reason
+    assert "ambiguous_far" in a.flags.split(",")

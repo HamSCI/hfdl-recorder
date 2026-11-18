@@ -981,3 +981,13 @@ def test_cli_passes_the_authority_db(tmp_path, monkeypatch, extra, expect):
     with pytest.raises(SystemExit):
         cli.main()
     assert str(seen["authority_db"]) == expect
+
+
+def test_window_row_matches_row_for(tmp_path):
+    p, idx0 = _window(tmp_path / "win", 0.0123)
+    _registration(tmp_path / "reg", idx0)
+    regs = batch.Registrations(tmp_path / "reg")
+    x, meta = batch.load_window(p)
+    arr = batch.time_squitter(x, float(meta["fs"]), float(meta["t0_utc"]),
+                              float(meta["nominal_utc"]))
+    assert batch.window_row(p, meta, arr, regs) == batch._row_for(p, regs)

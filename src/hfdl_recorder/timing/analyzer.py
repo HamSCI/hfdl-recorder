@@ -375,13 +375,19 @@ def _not_found(reason: str, snr_db: float = float("nan")) -> Arrival:
 
 
 def time_squitter(x: np.ndarray, fs: float, t0_utc: float, nominal_utc: float,
-                  label_lag_s: float = 0.0) -> Arrival:
+                  label_lag_s: float = 0.0, *,
+                  refuse_ambiguous: bool = True) -> Arrival:
     """Time the squitter in window x; see the module docstring for the method.
 
     ``label_lag_s`` is how late the window's UTC label runs; it comes off the
     arrival.  An analysis option only: nothing on the station sets it (the
     batch leaves it 0, and label-check's result file feeds nothing).  ``delay_s`` is arrival minus ``nominal_utc``.  Bad data never
     raises: it comes back found=False with a reason.
+
+    With ``refuse_ambiguous=False`` a window that would come back ambiguous
+    is timed through step 7 instead, and carries ``ambiguous_far`` and/or
+    ``ambiguous_near`` in ``flags``.  ``v2_view`` turns that back into the
+    default answer.
     """
     x = np.asarray(x, dtype=complex)
     tpl = np.asarray(timing_template(), dtype=float)
@@ -468,7 +474,12 @@ def time_squitter(x: np.ndarray, fs: float, t0_utc: float, nominal_utc: float,
     width_s = _lobe_width(pair, jp) / (_UPSAMPLE * fs)
     ratio2, delay2 = _second_path(pair, jp, fs)
 
-    if second_far >= AMBIGUOUS_RATIO * peak or ratio2 >= AMBIGUOUS_RATIO:
+    flags = []
+    if second_far >= AMBIGUOUS_RATIO * peak:
+        flags.append("ambiguous_far")
+    if ratio2 >= AMBIGUOUS_RATIO:
+        flags.append("ambiguous_near")
+    if flags and refuse_ambiguous:
         return _not_found("ambiguous", snr_db)
 
     # 7. Quality; it never moves the answer or refuses it.
@@ -480,7 +491,6 @@ def time_squitter(x: np.ndarray, fs: float, t0_utc: float, nominal_utc: float,
     jr = int(np.argmax(ref))
     distortion = _lobe_distortion(pair, jp, ref, jr, fs)
     rel_noise = _noise_sigma(x, fs) * float(np.sqrt(np.sum(np.abs(h_pair) ** 2))) / pair[jp]
-    flags = []
     if distortion > max(LOBE_DISTORTION_FLAG, LOBE_NOISE_FACTOR * rel_noise):
         flags.append("unresolved_multipath")
     tone_start = _prekey_start(xd, fs, a1_p, lead)
@@ -511,3 +521,11 @@ def time_squitter(x: np.ndarray, fs: float, t0_utc: float, nominal_utc: float,
         a1_utc=float(a1_utc),
         arrival_offset_s=float(arrival_offset_s),
     )
+
+
+def v2_view(a: Arrival) -> Arrival:
+    """The answer version 2 gives: ambiguous windows refused, the rest as is."""
+    fl = a.flags.split(",")
+    if "ambiguous_far" in fl or "ambiguous_near" in fl:
+        return _not_found("ambiguous", a.snr_db)
+    return a

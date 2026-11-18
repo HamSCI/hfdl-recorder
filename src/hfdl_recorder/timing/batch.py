@@ -113,7 +113,7 @@ from typing import Callable, Optional
 import numpy as np
 
 from hfdl_recorder.timing import sigmondb_rows
-from hfdl_recorder.timing.analyzer import ANALYZER_VERSION, time_squitter
+from hfdl_recorder.timing.analyzer import ANALYZER_VERSION, Arrival, time_squitter
 
 logger = logging.getLogger(__name__)
 
@@ -338,16 +338,28 @@ def _exclusions(row: dict) -> str:
     return ",".join(out)
 
 
+def load_window(path: Path) -> tuple[np.ndarray, dict]:
+    """A saved window's samples (complex128) and parsed meta."""
+    with np.load(path, allow_pickle=False) as z:
+        x = np.asarray(z["x"], dtype=complex)
+        meta = json.loads(str(z["meta"]))
+    return x, meta
+
+
 def _row_for(path: Path, regs: Registrations) -> tuple[dict, bool]:
     """(row, registration_missing): the flag says a usable registration was
     wanted (the window carries an input index) but none matched."""
-    with np.load(path, allow_pickle=False) as z:
-        x = np.asarray(z["x"])
-        meta = json.loads(str(z["meta"]))
+    x, meta = load_window(path)
+    arr = time_squitter(x, float(meta["fs"]), float(meta["t0_utc"]),
+                        float(meta["nominal_utc"]))
+    return window_row(path, meta, arr, regs)
+
+
+def window_row(path: Path, meta: dict, arr: Arrival,
+               regs: Registrations) -> tuple[dict, bool]:
+    """Build the row for one timed window; same (row, missing) as _row_for."""
     t0 = float(meta["t0_utc"])
     nominal = float(meta["nominal_utc"])
-    fs = float(meta["fs"])
-    arr = time_squitter(x, fs, t0, nominal)
 
     row = {k: _clean(v) for k, v in meta.items()
            if k not in ("counter_map", "decimation")}
