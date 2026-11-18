@@ -251,10 +251,12 @@ def marks(summary: list[dict]) -> list[tuple[str, bool, str]]:
                 f"rms > 1.2 x v2 at SNR {sorted(worse)}"))
 
     h = [r for r in one if r["snr_db"] >= 0] + s1
-    bad = [r["case"] for r in h if not _ok(r["honesty"], 0.7, 1.5)]
+    bad = [(r["case"], r["honesty"]) for r in h
+           if not _ok(r["honesty"], 0.7, 1.5)]
     out.append(("S4", bool(h) and not bad,
                 f"{len(h) - len(bad)}/{len(h)} cases with honesty in [0.7, 1.5]"
-                + (f"; failing {bad[:6]}" if bad else "")))
+                + (f"; failing {len(bad)}: "
+                   + ", ".join(f"{c} ({v:.2f})" for c, v in bad) if bad else "")))
     return out
 
 

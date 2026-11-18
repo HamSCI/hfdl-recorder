@@ -83,3 +83,13 @@ def test_quick_run_writes_outputs(tmp_path):
     # a rerun resumes: nothing new
     fs.main(["run", "--out", str(tmp_path), "--quick", "--workers", "1"])
     assert len(fs.read_trials(tmp_path / "cases.csv")) == 4
+
+
+def test_marks_name_every_failing_case():
+    rows = _s1_summary(1.0)
+    for i in range(8):
+        rows.append(dict(rows[0], case=f"extra_{i}", honesty=0.5 + 0.01 * i))
+    detail = {n: d for n, _, d in fs.marks(rows)}["S4"]
+    assert "failing 8" in detail
+    for i in range(8):
+        assert f"extra_{i} ({0.5 + 0.01 * i:.2f})" in detail
