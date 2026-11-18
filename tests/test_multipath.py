@@ -141,3 +141,145 @@ def test_render_clock_scales_from_a1():
         m = np.abs(ks.render(sym, up, n, a1, ks.Pulse(), c))
         want = a1 + (k + 0.5) * (1 + c * 1e-6) / 1800
         assert abs(np.argmax(m) / up - want) * FS < 0.03
+
+
+# ---- Task 5: more paths, the joint refit and the stop rule ----
+
+from hfdl_recorder.timing import waveform as w
+
+
+def _multi(d, paths, snr_db, seed, pulse=ks.Pulse(), clock_ppm=0.0):
+    return ks.synth_burst(FS, d, paths, snr_db=snr_db, pulse=pulse,
+                          rng=np.random.default_rng(seed), clock_ppm=clock_ppm)
+
+
+def _errors(r, want):
+    """Delay error of each fitted path against the sorted true delays."""
+    assert r.ok, r.reason
+    assert len(r.paths) == len(want), [p.delay_s for p in r.paths]
+    return [abs(p.delay_s - d) for p, d in zip(r.paths, sorted(want))]
+
+
+def test_constants():
+    assert mp.MAX_PATHS == 4
+    assert (mp.SEARCH_EARLY_S, mp.SEARCH_LATE_S) == (0.020, 0.020)
+    assert (mp.DOPPLER_SEARCH_HZ, mp.DOPPLER_STEP_HZ) == (1.5, 0.25)
+    assert mp.MIN_PATH_SEP_S == 0.25e-3
+    assert mp.PATH_DJ_MIN == 12.0
+
+
+@pytest.mark.parametrize("extra", [0.0005, 0.0025])
+def test_two_paths_resolved(extra):
+    d = 0.0101
+    for i in range(5):
+        x = _multi(d, [(0.0, 1.0, 0.0), (extra, 0.5, 0.5)], 20, 300 + i)
+        r = _fit(x)
+        assert r.ok, r.reason
+        assert len(r.paths) == 2, (i, [p.delay_s for p in r.paths])
+        assert max(_errors(r, [d, d + extra])) < 20e-6, (i, _errors(r, [d, d + extra]))
+
+
+def test_earliest_path_is_reference():
+    d = 0.0101
+    x = _multi(d, [(0.0, 0.4, 0.0), (0.003, 1.0, 0.0)], 20, 31)
+    r = _fit(x)
+    assert max(_errors(r, [d, d + 0.003])) < 20e-6
+    assert r.ref == 0 and r.strongest == 1
+    assert abs(r.paths[r.ref].delay_s - d) < 20e-6
+
+
+def test_far_late_path_found():
+    d = 0.0101
+    x = _multi(d, [(0.0, 1.0, 0.0), (0.014, 0.3, 0.0)], 20, 37)
+    r = _fit(x)
+    assert max(_errors(r, [d, d + 0.014])) < 20e-6
+
+
+def test_v2_ambiguous_near_window_fitted():
+    # The window of test_analyzer's test_equal_echo_within_50ms_is_ambiguous.
+    # synth_squitter fills the probe slots with random data, so only the
+    # preamble is known there.
+    d = 0.0101
+    x = w.synth_squitter(FS, d, snr_db=20, paths=[(0.0, 1.0), (0.0025, 0.9)],
+                         rng=np.random.default_rng(5))
+    r = _fit(x, segments="preamble")
+    assert r.ok, r.reason
+    assert max(_errors(r, [d, d + 0.0025])) < 20e-6
+
+
+@pytest.mark.parametrize("snr", [0, 20, 40])
+def test_no_false_path(snr):
+    # Review Focus 3.
+    extra = 0
+    for i in range(20):
+        r = _fit(_burst(0.004 + 0.0007 * i, snr, 500 + 20 * snr + i))
+        extra += len(r.paths) > 1
+    assert extra <= 1, extra
+
+
+def test_rate_offset_no_false_path():
+    # Controller ruling 2: with the rate free, a -250 ppm burst fitted with
+    # its own pulse stays one path, to the stop rule's false-alarm rate
+    # (the bar of test_no_false_path: at most 1 of 20).
+    d = 0.0101
+    for pulse in (ks.Pulse("rc", 0.35), ks.Pulse("rrc", 0.35)):
+        extra = 0
+        for i in range(20):
+            x = _multi(d, [(0.0, 1.0, 0.0)], 40, 600 + i, pulse=pulse,
+                       clock_ppm=-250.0)
+            r = _fit(x, pulse=pulse)
+            assert r.ok, r.reason
+            extra += len(r.paths) > 1
+            assert abs(r.paths[r.strongest].delay_s - d) < 5e-6
+            assert abs(r.clock_ppm + 250.0) < 5.0
+        assert extra <= 1, (pulse, extra)
+
+
+def test_refit_paths_same_count():
+    d = 0.0101
+    x = _multi(d, [(0.0, 1.0, 0.0), (0.0025, 0.5, 0.5)], 20, 41)
+    full = _fit(x)
+    assert len(full.paths) == 2
+    pre = mp.refit_paths(x, FS, T0, NOMINAL, full, segments="preamble")
+    assert pre.ok, pre.reason
+    assert pre.segments == "preamble"
+    assert len(pre.paths) == 2
+    for a, b in zip(pre.paths, full.paths):
+        assert abs(a.delay_s - b.delay_s) < 50e-6
+
+
+def _nearest(r, want):
+    """For each true delay, the error of the nearest fitted path."""
+    if not r.ok or not r.paths:
+        return [float("inf")] * len(want)
+    return [min(abs(p.delay_s - d) for p in r.paths) for d in want]
+
+
+def test_mutation_no_joint_refit_fails_overlap():
+    d, extra = 0.0101, 0.0005
+    bad = good = 0
+    for i in range(5):
+        x = _multi(d, [(0.0, 1.0, 0.0), (extra, 0.7, 0.0)], 30, 700 + i)
+        s = _seed(x)
+        assert s.found, s.reason
+        joint = mp.fit_paths(x, FS, T0, NOMINAL, s)
+        good += max(_nearest(joint, [d, d + extra])) < 20e-6
+        lone = mp.fit_paths(x, FS, T0, NOMINAL, s, joint_refit=False)
+        bad += max(_nearest(lone, [d, d + extra])) > 20e-6
+    assert good == 5, good
+    assert bad >= 3, bad
+
+
+def test_mutation_wrong_pulse_fails():
+    d = 0.0101
+    made = ks.Pulse("rrc", 0.35)
+    broken = 0
+    for i in range(5):
+        x = _multi(d, [(0.0, 1.0, 0.0)], 40, 800 + i, pulse=made)
+        right = _fit(x, pulse=made)
+        assert right.ok and len(right.paths) == 1, (i, len(right.paths))
+        assert abs(right.paths[0].delay_s - d) < 5e-6
+        wrong = _fit(x, pulse=ks.Pulse("rc", 0.35))
+        broken += (not wrong.ok or len(wrong.paths) > 1
+                   or abs(wrong.paths[wrong.ref].delay_s - d) > 5e-6)
+    assert broken >= 3, broken
