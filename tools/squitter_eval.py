@@ -487,12 +487,16 @@ def _exclusion_reasons(r) -> list:
 
 
 def _latest_analysis(rows, counts) -> list:
-    """One row per window: the newest analyser's (``analyzer_version``; a
-    row without one came from version 1).  Rows naming no window stay."""
+    """One row per window and UTC day: the newest analyser's
+    (``analyzer_version``; a row without one came from version 1).  Window
+    names repeat daily, so the day belongs in the key.  Rows naming no
+    window stay."""
     best = {}
     out = []
     for r in rows:
-        key = (r.get("radiod_id"), r.get("window_file"))
+        t = _finite(r.get("nominal_utc"))
+        key = (r.get("radiod_id"), r.get("window_file"),
+               None if t is None else _utc_day(t))
         if key[1] is None:
             out.append(r)
             continue

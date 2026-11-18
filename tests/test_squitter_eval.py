@@ -696,3 +696,25 @@ def test_newest_analyser_row_wins(tmp_path):
     for (st, gs, band), per_night in ev.check1["per_key"].items():
         for off, sd, n in per_night.values():
             assert abs(off - OFFSET_S) < 0.05e-3
+
+
+def _win_row(version, t, name="gs1-8977-0100.npz"):
+    return {"radiod_id": "RX-A", "window_file": name,
+            "analyzer_version": version, "nominal_utc": t}
+
+
+def test_same_window_name_on_two_days_both_kept():
+    from collections import Counter
+    counts = Counter()
+    rows = [_win_row(2, NIGHT0), _win_row(2, NIGHT0 + DAY_S)]
+    assert len(se._latest_analysis(rows, counts)) == 2
+    assert counts["superseded_analysis"] == 0
+
+
+def test_same_window_same_day_newest_wins():
+    from collections import Counter
+    counts = Counter()
+    rows = [_win_row(1, NIGHT0), _win_row(2, NIGHT0 + 1.0)]
+    out = se._latest_analysis(rows, counts)
+    assert len(out) == 1 and out[0]["analyzer_version"] == 2
+    assert counts["superseded_analysis"] == 1
