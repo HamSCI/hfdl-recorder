@@ -6,8 +6,8 @@ statement of ARINC 635, not copied.  Line numbers refer to that tag.
 * Frame layout, lines 29-41 and the framer states, lines 780-890: A1, A2
   (127 symbols each), M1 (127), M2 (15, the first 15 symbols of the same M1
   sequence, lines 454-458), then nine T blocks (15 each, ``eq_train_seq_cnt
-  = 9``, line 846), then 72 data segments for a single slot
-  (``DATA_FRAME_CNT_SINGLE_SLOT``, line 33), each of 30 data symbols
+  = 9``, line 847), then 72 data segments for a single slot
+  (``DATA_FRAME_CNT_SINGLE_SLOT``, line 37), each of 30 data symbols
   followed by one T block of 15 (lines 878-890).  The preamble is
   127 + 127 + 127 + 15 + 135 = 531 symbols.
 * The probe is the T block, 15 bits ``0x9AF`` (line 181), BPSK +1/-1 as
@@ -21,8 +21,9 @@ statement of ARINC 635, not copied.  Line numbers refer to that tag.
   Data symbols are scrambled by a 15-bit m-sequence (lines 331-347,
   1004-1013): each is multiplied by +1 or -1.  So the data alphabet is its
   constellation closed under negation.  The unit-modulus phases of QPSK
-  and 8-PSK, exp(j 2 pi k / M), follow liquid-dsp's ``MODEM_PSK`` (the
-  library dumphfdl calls); only the alphabet matters here, not the order.
+  and 8-PSK are assumed exp(j 2 pi k / M); liquid-dsp may offset by pi/M.
+  The scrambler's +-1 flip and an unknown-data fit make the difference
+  invisible to this module.
 * Data and probes do not depend on the M1 shift beyond that constellation.
 
 The pulse shapes and renderer are our own.

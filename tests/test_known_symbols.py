@@ -110,6 +110,7 @@ def _real(name):
 # pass at the same A1.  Until someone explains the drift, the probes cannot help
 # the fit; known_stream defaults to "preamble".
 _PROBES_XFAIL = pytest.mark.xfail(
+    strict=True,
     reason="probes reach 2.6-2.75x of the wrong-sequence median, not 3x; "
            "the statistic decays along the burst (symbol-clock drift)")
 
@@ -143,3 +144,32 @@ def test_real_windows_carry_the_probes(name, which):
             sym[lo:hi] = seq
         wrong.append(_probe_stat(x, fs, a1_s, sym, blocks))
     assert true_stat >= 3 * np.median(wrong), (true_stat, np.median(wrong))
+
+
+def test_t_sequence_is_0x9af_and_sits_in_the_preamble():
+    packed = 0
+    for b in w._T_BITS:
+        packed = (packed << 1) | b
+    assert packed == 0x9AF
+    s, _ = ks.known_stream(0, "preamble")
+    assert np.array_equal(s[396:531].real, np.tile(w._bpsk(w._T_BITS), 9))
+
+
+@pytest.mark.parametrize("name", ["4-8912-2558.npz", "4-8912-2566.npz"])
+def test_true_t_beats_every_single_bit_neighbour(name):
+    x, fs, a1_s, shift = _real(name)
+    stream, _ = ks.known_stream(shift, "preamble")
+    blocks = [(396 + 15 * b, 411 + 15 * b) for b in range(9)]
+    t = w._bpsk(w._T_BITS)
+
+    def stat(seq):
+        sym = np.zeros(len(stream))
+        for lo, hi in blocks:
+            sym[lo:hi] = seq
+        return _probe_stat(x, fs, a1_s, sym, blocks)
+
+    true = stat(t)
+    for i in range(15):
+        nb = t.copy()
+        nb[i] = -nb[i]
+        assert true > stat(nb), i
