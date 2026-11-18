@@ -1,0 +1,85 @@
+"""Synthetic grid tool (tools/fit_synth.py): summary, marks, quick run."""
+
+import importlib.util
+import math
+import sys
+from pathlib import Path
+
+import pytest
+
+_TOOL = Path(__file__).resolve().parent.parent / "tools" / "fit_synth.py"
+_spec = importlib.util.spec_from_file_location("fit_synth", _TOOL)
+fs = importlib.util.module_from_spec(_spec)
+sys.modules["fit_synth"] = fs
+_spec.loader.exec_module(fs)
+
+
+def _trial(case, seed, n_true, truth, fit, sig, v2, n_conf=None, **kw):
+    row = dict(case=case, n_true=n_true, snr_db=kw.get("snr", 20.0),
+               spacing_ms=kw.get("sp", 0.0), amp2=kw.get("a", 0.0),
+               ddop_hz=0.0, order="", seed=seed, truth_delays_s=truth,
+               truth_amps=kw.get("amps", [1.0] * n_true), fit_delays_s=fit,
+               fit_sigmas_s=sig, fit_confirmed=[1] * len(fit), ok=True,
+               reason="ok", n_paths=len(fit),
+               n_confirmed=len(fit) if n_conf is None else n_conf,
+               v2_found=True, v2_delay_s=v2, cpu_s=0.5)
+    return row
+
+
+def test_summarise_counts_and_errors():
+    t = 0.0123
+    trials = [
+        _trial("one", 0, 1, [t], [t + 1e-6], [1e-6], t + 2e-6),
+        _trial("one", 1, 1, [t], [t - 3e-6], [2e-6], t - 4e-6),
+        _trial("one", 2, 1, [t], [t, t + 1e-3], [1e-6, 1e-6], t),   # extra path
+        _trial("two", 0, 2, [t, t + 5e-4], [t + 5e-4 + 2e-6, t + 1e-6],
+               [1e-6, 1e-6], t + 3e-6, amps=[0.5, 1.0], sp=0.5, a=0.5),
+        _trial("two", 1, 2, [t, t + 5e-4], [t], [1e-6], t - 3e-6,
+               amps=[0.5, 1.0], sp=0.5, a=0.5),
+    ]
+    s = {r["case"]: r for r in fs.summarise(trials)}
+    one, two = s["one"], s["two"]
+    assert one["count_correct"] == pytest.approx(2 / 3, abs=1e-12)
+    assert one["false_extra"] == pytest.approx(1 / 3, abs=1e-12)
+    assert one["rms_err_s"][0] == pytest.approx(math.sqrt((1 + 9 + 0) / 3) * 1e-6, abs=1e-12)
+    assert one["bias_s"][0] == pytest.approx(-2 / 3 * 1e-6, abs=1e-12)
+    # z = 1, -1.5, 0 -> rms sqrt(3.25 / 3)
+    assert one["honesty"] == pytest.approx(math.sqrt(3.25 / 3), abs=1e-12)
+    assert one["v2_err_earliest_s"] == pytest.approx(math.sqrt((4 + 16 + 0) / 3) * 1e-6, abs=1e-12)
+    assert two["count_correct"] == 0.5
+    # trial 1 matches both; trial 2 has one fit path, matched to the nearer one
+    assert two["rms_err_s"][0] == pytest.approx(math.sqrt((1 + 0) / 2) * 1e-6, abs=1e-12)
+    assert two["rms_err_s"][1] == pytest.approx(math.sqrt((2 ** 2 + 500 ** 2) / 2) * 1e-6, abs=1e-12)
+    # v2 against the strongest (the later path, +0.5 ms)
+    assert two["v2_err_strongest_s"] > 4.9e-4
+
+
+def _s1_summary(correct):
+    rows = []
+    for sp in (0.5, 0.8):
+        for a in (0.3, 0.5):
+            rows.append(dict(case=f"s1_{sp}_{a}", n_true=2, snr_db=20.0,
+                             spacing_ms=sp, amp2=a, count_correct=correct,
+                             rms_err_s=[5e-6, 6e-6], honesty=1.0,
+                             false_extra=0.0, v2_err_earliest_s=1e-5))
+    return rows
+
+
+def test_marks_pass_and_fail():
+    good = {n: ok for n, ok, _ in fs.marks(_s1_summary(0.9))}
+    assert good["S1"] and good["S4"]
+    bad = {n: ok for n, ok, _ in fs.marks(_s1_summary(0.8))}   # one trial short
+    assert not bad["S1"]
+    assert not good["S2"] and not good["S3"]     # no cases: not a pass
+
+
+def test_quick_run_writes_outputs(tmp_path):
+    rc = fs.main(["run", "--out", str(tmp_path), "--quick", "--workers", "1"])
+    assert rc == 0
+    assert (tmp_path / "cases.csv").exists() and (tmp_path / "synth.md").exists()
+    trials = fs.read_trials(tmp_path / "cases.csv")
+    assert len(trials) == 4
+    assert "S1" in (tmp_path / "synth.md").read_text()
+    # a rerun resumes: nothing new
+    fs.main(["run", "--out", str(tmp_path), "--quick", "--workers", "1"])
+    assert len(fs.read_trials(tmp_path / "cases.csv")) == 4
