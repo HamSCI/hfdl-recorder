@@ -212,8 +212,10 @@ def test_no_false_path(snr):
     # Review Focus 3.
     extra = 0
     for i in range(20):
-        r = _fit(_burst(0.004 + 0.0007 * i, snr, 500 + 20 * snr + i))
+        d = 0.004 + 0.0007 * i
+        r = _fit(_burst(d, snr, 500 + 20 * snr + i))
         extra += len(r.paths) > 1
+        assert abs(_ref(r).delay_s - d) < 20e-6, (i, r.ref, len(r.paths))
     assert extra <= 1, extra
 
 
@@ -230,9 +232,34 @@ def test_rate_offset_no_false_path():
             r = _fit(x, pulse=pulse)
             assert r.ok, r.reason
             extra += len(r.paths) > 1
-            assert abs(r.paths[r.strongest].delay_s - d) < 5e-6
+            assert abs(r.paths[r.ref].delay_s - d) < 5e-6, (pulse, i, r.ref)
             assert abs(r.clock_ppm + 250.0) < 5.0
         assert extra <= 1, (pulse, extra)
+
+
+def test_false_path_is_not_ref():
+    # Review fix round 1: seed 601 (rc, -250 ppm, 40 dB) grows a noise path
+    # 0.73 ms early, 64 dB down, at the Doppler grid's edge.  It stays in
+    # paths, unconfirmed; ref stays on the true path.
+    d = 0.0101
+    x = _multi(d, [(0.0, 1.0, 0.0)], 40, 601, clock_ppm=-250.0)
+    r = _fit(x)
+    assert r.ok, r.reason
+    assert len(r.paths) == 2, [p.delay_s for p in r.paths]
+    assert r.ref == 1 == r.strongest
+    assert abs(r.paths[r.ref].delay_s - d) < 5e-6
+    assert r.paths[r.ref].confirmed and not r.paths[0].confirmed
+
+
+def test_weak_earlier_path_is_ref():
+    # A genuine path 20 dB down and 3 ms early is confirmed and is ref.
+    d = 0.0101
+    x = _multi(d, [(0.0, 0.1, 0.0), (0.003, 1.0, 0.0)], 30, 43)
+    r = _fit(x)
+    assert max(_errors(r, [d, d + 0.003])) < 20e-6
+    assert r.ref == 0 and r.strongest == 1
+    assert all(p.confirmed for p in r.paths)
+    assert abs(r.paths[r.ref].delay_s - d) < 20e-6
 
 
 def test_refit_paths_same_count():

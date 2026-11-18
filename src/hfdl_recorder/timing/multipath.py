@@ -43,7 +43,9 @@ or more, both J on the K+1 mask and the K-path model refined again there;
 sigma_eff^2 = J_{K+1} / (n_mask - 2(K+1)).  A backward pass with the same
 test then removes any path the later ones made redundant, and the search
 resumes if that freed a slot with a net gain (``_SEARCH_ROUNDS`` at most).
-Paths come out sorted by delay; ``ref`` is 0, the earliest.
+Paths come out sorted by delay.  ``ref`` is the earliest confirmed path:
+within ``CONFIRM_DB`` of the strongest and off the Doppler grid's edge
+(``_confirm``); unconfirmed paths stay in ``paths``, flagged.
 
 Sigma.  The residual J sums |r|^2 over complex samples, so each real
 component carries variance ``J / (2 n_mask - P)`` with P real parameters;
@@ -78,6 +80,7 @@ DOPPLER_SEARCH_HZ = 1.5     # Doppler hypotheses: strongest's +/- this ...
 DOPPLER_STEP_HZ = 0.25      # ... in steps of this
 MIN_PATH_SEP_S = 0.25e-3    # no candidate closer than this to a path
 PATH_DJ_MIN = 12.0          # stop rule: J drop in noise variances to keep a path
+CONFIRM_DB = 30.0           # a path within this of the strongest may be ref
 _PAD_SYM = 12               # template grid: silent symbols ahead of A1
 _MAX_MOVE_SYM = 2.0         # an A1 that moves further has diverged
 _MASK_ROUNDS = 4            # refinements, each on a rebuilt mask
@@ -98,6 +101,7 @@ class PathFit:
     amp: complex
     snr_db: float          # |amp|^2 * mean burst power / noise_sigma^2, in dB
     sigma_s: float         # 1-sigma delay from the fit covariance
+    confirmed: bool = True  # may serve as ref; see FitResult.ref
 
 
 @dataclass
@@ -105,7 +109,7 @@ class FitResult:
     ok: bool
     reason: str            # ok, no_seed, bad_input, too_few_samples, diverged
     paths: list[PathFit]   # sorted by delay, earliest first
-    ref: int               # reference path index: 0, the earliest significant
+    ref: int               # reference path index: the earliest confirmed path
     strongest: int
     noise_sigma: float     # per-sample complex RMS, analyzer._noise_sigma
     resid_ratio: float     # J / (n_mask * noise_sigma**2)
@@ -473,8 +477,10 @@ def _finish(model: _Model, theta, K, m, J, *, t0_utc, nominal_utc, noise,
     order = sorted(range(K), key=lambda k: paths[k].delay_s)
     paths = [paths[k] for k in order]
     strongest = int(np.argmax([abs(q.amp) for q in paths]))
+    _confirm(paths, strongest)
+    ref = next(k for k, q in enumerate(paths) if q.confirmed)
     return FitResult(
-        ok=True, reason="ok", paths=paths, ref=0, strongest=strongest,
+        ok=True, reason="ok", paths=paths, ref=ref, strongest=strongest,
         noise_sigma=noise,
         resid_ratio=float(J / (len(m) * noise ** 2)) if noise > 0 else float("nan"),
         n_mask=int(len(m)), pulse=pulse, segments=segments,
@@ -483,6 +489,25 @@ def _finish(model: _Model, theta, K, m, J, *, t0_utc, nominal_utc, noise,
         clock_sigma_ppm=float(np.sqrt(max(cov[4 * K, 4 * K], 0.0))),
         mask=m, m1_shift=model.m1,
     )
+
+
+def _confirm(paths: list[PathFit], strongest: int) -> None:
+    """Mark which paths may serve as ``ref`` (spec decision 1: the row's
+    delay names the earliest significant path).
+
+    A path is confirmed when its amplitude lies within ``CONFIRM_DB`` of the
+    strongest path's and its Doppler sits more than one ``DOPPLER_STEP_HZ``
+    inside the search grid around the strongest path's.  The stop rule
+    alone admits about 1 % of noise-only paths, some 60 dB down at the
+    grid's edge (seed 601 at -250 ppm, 40 dB: 0.73 ms early); as the
+    earliest path one would move the answer.  Unconfirmed paths stay in
+    ``paths``, flagged.  The strongest is always confirmed."""
+    a_s = abs(paths[strongest].amp)
+    f_s = paths[strongest].doppler_hz
+    edge = DOPPLER_SEARCH_HZ - DOPPLER_STEP_HZ
+    for k, q in enumerate(paths):
+        level_ok = a_s > 0 and abs(q.amp) >= a_s * 10 ** (-CONFIRM_DB / 20)
+        q.confirmed = k == strongest or (level_ok and abs(q.doppler_hz - f_s) < edge)
 
 
 def _clean(x) -> np.ndarray | None:
