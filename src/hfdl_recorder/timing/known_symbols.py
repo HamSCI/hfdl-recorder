@@ -91,15 +91,15 @@ def _block_symbols(m1_shift: int) -> tuple[np.ndarray, np.ndarray]:
     return pre, t
 
 
-def known_stream(m1_shift: int | None, segments: str = "preamble"
+def known_stream(m1_shift: int | None, segments: str = "all"
                  ) -> tuple[np.ndarray, np.ndarray]:
     """Symbols from A1 through the last probe, and which of them are known.
 
     Unknown symbols hold 0.  ``m1_shift=None`` marks M1 and M2 unknown.
-    ``segments`` defaults to "preamble": on the two real Riverhead windows
-    the probes match 2.6-2.75x the wrong-sequence median, short of the 3x
-    the plan asked (the match decays along the burst), so no caller relies on
-    them without asking for "all" or "probes".
+    The probes line up with a real burst only when the render follows the
+    transmitter's symbol clock (``render``'s ``clock_ppm``): Riverhead's
+    runs about -220 to -270 ppm against our sample clock, which moves the
+    last probe about 2.6 samples (Michael 2026-11-18).
     """
     if segments not in _SEGMENTS:
         raise ValueError(f"segments must be one of {_SEGMENTS}")
@@ -130,13 +130,17 @@ def known_runs(known: np.ndarray) -> list[tuple[int, int]]:
 
 
 def render(symbols: np.ndarray, fs: float, n: int, a1_s: float,
-           pulse: Pulse) -> np.ndarray:
+           pulse: Pulse, clock_ppm: float = 0.0) -> np.ndarray:
     """n samples at fs of complex ``symbols``; symbol k's pulse is centred at
-    a1_s + (k + 0.5) / 1800.  The 1440 Hz subcarrier runs from a1_s, attached
-    to the delayed signal as in ``waveform._render``."""
+    a1_s + (k + 0.5) * T, with T = (1 + clock_ppm * 1e-6) / 1800 s.  The
+    1440 Hz subcarrier runs from a1_s, attached to the delayed signal as in
+    ``waveform._render``; ``clock_ppm`` scales the symbol period only (a
+    carrier offset is a Doppler, fitted on its own).  A negative
+    ``clock_ppm`` makes the symbols come early by a growing amount; A1
+    itself stays at a1_s."""
     syms = np.asarray(symbols, dtype=complex)
     t = np.arange(n) / fs - a1_s
-    pos = t * SYMBOL_RATE - 0.5
+    pos = t * (SYMBOL_RATE / (1.0 + clock_ppm * 1e-6)) - 0.5
     k0 = np.floor(pos).astype(int)
     out = np.zeros(n, dtype=complex)
     for off in range(-_SPAN + 1, _SPAN + 1):
@@ -161,13 +165,16 @@ def synth_burst(fs: float, delay_s: float,
                 paths: Sequence[tuple[float, complex, float]], *, snr_db: float,
                 rng, pulse: Pulse = Pulse(), m1_shift: int = 0,
                 prekey_len: int = REAL_PREKEY_LEN,
-                prekey_phase: float | None = None) -> np.ndarray:
+                prekey_phase: float | None = None,
+                clock_ppm: float = 0.0) -> np.ndarray:
     """A window holding one single-slot burst with the known symbols.
 
     Path k is (extra_delay_s, amplitude, doppler_hz); its A1 starts at
     0.03 + delay_s + extra_delay_s + 448/1800.  Data symbols are random in
     the M1 shift's constellation.  Noise is complex white at ``snr_db``
-    against the mean power of one unit-amplitude path.
+    against the mean power of one unit-amplitude path.  ``clock_ppm`` runs
+    the transmitter's symbol clock off 1800 Bd (see ``render``); A1 stays
+    put and the pre-key ends at A1.
     """
     n = int(round((_LEAD_S + SLOT_S) * fs))
     if prekey_phase is None:
@@ -182,10 +189,10 @@ def synth_burst(fs: float, delay_s: float,
 
     def path(extra: float) -> np.ndarray:
         t_a1 = a1_s + extra
-        out = render(sym, fs, n, t_a1, pulse)
+        out = render(sym, fs, n, t_a1, pulse, clock_ppm)
         if prekey_len > 0:
-            out = out + rot * render(ones, fs, n, t_a1 - prekey_len / SYMBOL_RATE,
-                                     pulse)
+            t_pk = t_a1 - prekey_len * (1.0 + clock_ppm * 1e-6) / SYMBOL_RATE
+            out = out + rot * render(ones, fs, n, t_pk, pulse, clock_ppm)
         return out
 
     idx = np.arange(n) / fs

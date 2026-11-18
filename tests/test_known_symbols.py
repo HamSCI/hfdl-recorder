@@ -6,6 +6,7 @@ import pytest
 
 from hfdl_recorder.timing import analyzer as an
 from hfdl_recorder.timing import known_symbols as ks
+from hfdl_recorder.timing import multipath as mp
 from hfdl_recorder.timing import waveform as w
 
 FIXTURES = Path(__file__).parent / "fixtures" / "squitters"
@@ -78,13 +79,14 @@ def test_synth_path_lands_where_asked():
     assert abs(best - a1_true) * FS < 0.01
 
 
-def _probe_stat(x, fs, a1_s, sym, blocks):
+def _probe_stat(x, fs, a1_s, sym, blocks, clock_ppm=0.0):
     """Mean over blocks of |<x,s>| / sqrt(<x,x><s,s>) on each block's samples."""
-    s = ks.render(sym, fs, len(x), a1_s, ks.Pulse())
+    s = ks.render(sym, fs, len(x), a1_s, ks.Pulse(), clock_ppm)
+    T = (1 + clock_ppm * 1e-6) / 1800
     out = []
     for lo, hi in blocks:
-        i0 = int(round((a1_s + lo / 1800) * fs))
-        i1 = int(round((a1_s + hi / 1800) * fs))
+        i0 = int(round((a1_s + lo * T) * fs))
+        i1 = int(round((a1_s + hi * T) * fs))
         xs, ss = x[i0:i1], s[i0:i1]
         out.append(abs(np.vdot(ss, xs)) /
                    np.sqrt(np.vdot(xs, xs).real * np.vdot(ss, ss).real))
@@ -102,24 +104,33 @@ def _real(name):
     return xr, fs, arr.a1_utc - float(meta["t0_utc"]), arr.m1_shift
 
 
-# Measured 2026-11-18: the 72 probes reach 2.75x (2558) and 2.63x (2566) of the
-# wrong-sequence median against the 3x asked.  Per-block, the statistic falls
-# from 0.77 (first 24 blocks) to 0.23 (last 24) on 2558: the A1-anchored render
-# drifts off the real symbol clock by about 2 samples over the burst, and
-# moving A1 earlier by 2 samples lifts the mean to 0.74.  The nine T blocks
-# pass at the same A1.  Until someone explains the drift, the probes cannot help
-# the fit; known_stream defaults to "preamble".
-_PROBES_XFAIL = pytest.mark.xfail(
-    strict=True,
-    reason="probes reach 2.6-2.75x of the wrong-sequence median, not 3x; "
-           "the statistic decays along the burst (symbol-clock drift)")
+def _real_fitted(name):
+    """The window at the one-path fit's A1, Doppler and symbol-clock rate.
+
+    Without the rate the 72 probes reached only 2.75x (2558) and 2.63x
+    (2566) of the wrong-sequence median: the A1-anchored 1800 Bd render
+    drifts ~2.6 samples off Riverhead's symbol clock by the last probe
+    (tools/probe_lag_fit.py; Michael 2026-11-18)."""
+    with np.load(FIXTURES / name) as z:
+        x = np.asarray(z["x"], dtype=complex)
+        meta = json.loads(str(z["meta"]))
+    fs = float(meta["fs"])
+    seed = an.time_squitter(x, fs, meta["t0_utc"], meta["nominal_utc"],
+                            refuse_ambiguous=False)
+    r = mp.fit_paths(x, fs, meta["t0_utc"], meta["nominal_utc"], seed)
+    assert r.ok, r.reason
+    p = r.paths[r.ref]
+    xr = x * np.exp(-2j * np.pi * p.doppler_hz * np.arange(len(x)) / fs)
+    return xr, fs, p.a1_s, seed.m1_shift, r.clock_ppm
 
 
 @pytest.mark.parametrize("name", ["4-8912-2558.npz", "4-8912-2566.npz"])
-@pytest.mark.parametrize("which", [pytest.param("probes", marks=_PROBES_XFAIL),
-                                   "tblocks"])
+@pytest.mark.parametrize("which", ["probes", "tblocks"])
 def test_real_windows_carry_the_probes(name, which):
-    x, fs, a1_s, shift = _real(name)
+    if which == "probes":
+        x, fs, a1_s, shift, ppm = _real_fitted(name)
+    else:
+        (x, fs, a1_s, shift), ppm = _real(name), 0.0
     stream, known = ks.known_stream(shift, "probes")
     if which == "probes":
         idx = np.flatnonzero(known)
@@ -131,7 +142,7 @@ def test_real_windows_carry_the_probes(name, which):
     keep = np.zeros(len(stream), dtype=bool)
     keep[idx] = True
     true_sym = np.where(keep, stream, 0.0)
-    true_stat = _probe_stat(x, fs, a1_s, true_sym, blocks)
+    true_stat = _probe_stat(x, fs, a1_s, true_sym, blocks, ppm)
     t = w._bpsk(w._T_BITS)
     rng = np.random.default_rng(0)
     wrong = []
@@ -142,7 +153,7 @@ def test_real_windows_carry_the_probes(name, which):
         sym = np.zeros(len(stream))
         for lo, hi in blocks:
             sym[lo:hi] = seq
-        wrong.append(_probe_stat(x, fs, a1_s, sym, blocks))
+        wrong.append(_probe_stat(x, fs, a1_s, sym, blocks, ppm))
     assert true_stat >= 3 * np.median(wrong), (true_stat, np.median(wrong))
 
 
