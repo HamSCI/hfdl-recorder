@@ -1,0 +1,202 @@
+"""Streaming replay (tools/fit_replay.py): both arms, resume, guards."""
+
+import csv
+import json
+import shutil
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from hfdl_recorder.timing import batch
+from hfdl_recorder.timing import known_symbols as ks
+
+from .test_batch import FS, NOMINAL, _registration, _window
+
+_TOOLS = Path(__file__).resolve().parent.parent / "tools"
+sys.path.insert(0, str(_TOOLS))          # spawned pool workers import it by name
+import fit_replay as fr                  # noqa: E402
+
+PULSE = ("[b4.7]\nfamily = \"rc\"\nrolloff = 0.35\nn = 9\n"
+         "common_family = \"rrc_standard\"\ncommon_rolloff = 0.31\n")
+
+
+def _burst(delay, seed, paths=((0.0, 1.0, 0.0),), snr=30.0):
+    return ks.synth_burst(FS, delay, [(e, complex(a), d) for e, a, d in paths],
+                          snr_db=snr, rng=np.random.default_rng(seed))
+
+
+def _noise():
+    n = round((0.03 + 32 / 13) * FS)
+    rng = np.random.default_rng(3)
+    return rng.standard_normal(n) + 1j * rng.standard_normal(n)
+
+
+@pytest.fixture
+def tree(tmp_path):
+    """data/b4/squitters with a clean, an echo and a noise window."""
+    data = tmp_path / "data"
+    sq = data / "b4" / "squitters"
+    clean, idx0 = _window(sq, 0.0123, frame=0, x=_burst(0.0123, 1))
+    echo, _ = _window(sq, 0.0101, frame=1,
+                      x=_burst(0.0101, 2, [(0.0, 1.0, 0.0), (0.0025, 0.9, 0.0)], 40))
+    noise, _ = _window(sq, 0.0, frame=2, x=_noise())
+    _registration(data / "b4" / "t3_shadow", idx0)
+    (tmp_path / "pulse.toml").write_text(PULSE)
+    return types.SimpleNamespace(data=data, sq=sq, out=tmp_path / "out",
+                                 pulse=tmp_path / "pulse.toml",
+                                 clean=clean, echo=echo, noise=noise)
+
+
+def _run(t, *extra):
+    return fr.main(["run", "--data", str(t.data), "--station", "b4", "--out",
+                    str(t.out), "--pulse", str(t.pulse), "--workers", "1", *extra])
+
+
+def _build(t):
+    return fr.main(["build", "--out", str(t.out), "--data", str(t.data)])
+
+
+def _rows(t, arm):
+    p = t.out / "rows" / f"b4.{arm}.jsonl"
+    return [json.loads(s) for s in p.read_text().splitlines()]
+
+
+def _csv(t, arm):
+    with open(t.out / "arms" / arm / "b4" / "squitter-part1.csv", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def test_both_arms_same_windows(tree):
+    assert fr.main(["run", "--data", str(tree.data), "--station", "b4", "--out",
+                    str(tree.out), "--pulse", str(tree.pulse), "--workers", "2",
+                    "--split-every", "0"]) == 0          # the pool path
+    v2, fit = _rows(tree, "v2"), _rows(tree, "fit")
+    keys = {fr.window_key(p) for p in (tree.clean, tree.echo, tree.noise)}
+    assert {r["window_key"] for r in v2} == keys == {r["window_key"] for r in fit}
+    echo = fr.window_key(tree.echo)
+    v = next(r for r in v2 if r["window_key"] == echo)
+    f = next(r for r in fit if r["window_key"] == echo)
+    assert not v["found"] and v["reason"] == "ambiguous"
+    assert f["found"] and f["n_paths"] == 2
+    assert f["pulse_source"] == "table" and f["pulse_family"] == "rc"
+    assert len(json.loads(f["paths"])) == 2
+
+
+def test_v2_row_equals_batch(tree):
+    _run(tree)
+    row, _ = batch._row_for(tree.clean, batch.Registrations(tree.data / "b4" / "t3_shadow"))
+    row = {k: batch._clean(v) for k, v in row.items()}
+    got = next(r for r in _rows(tree, "v2") if r["window_key"] == fr.window_key(tree.clean))
+    assert got.pop("window_key") == fr.window_key(tree.clean)
+    assert got == json.loads(json.dumps(row))
+
+
+def test_fit_row_uses_counter_label(tree):
+    regs = batch.Registrations(tree.data / "b4" / "t3_shadow")
+    pulse, src = fr.pulse_for(fr.load_pulses(tree.pulse), "b4", 7)
+    v2, fit = fr.replay_one(tree.clean, regs, pulse, False, pulse_source=src)
+    assert fit["found"] and v2["found"]
+    assert v2["delay_counter_s"] is not None
+    assert abs((fit["delay_counter_s"] - v2["delay_counter_s"])
+               - (fit["delay_s"] - v2["delay_s"])) < 1e-9
+    assert fit["delay_s"] != v2["delay_s"]
+
+
+def test_pulse_from_table_entry(tree):
+    table = fr.load_pulses(tree.pulse)
+    p, src = fr.pulse_for(table, "b4", 7)
+    assert (p.family, p.rolloff, src) == ("rc", 0.35, "table")
+    p, src = fr.pulse_for(table, "b4", 8)
+    assert (p.family, p.rolloff, src) == ("rrc", 0.31, "default")
+    _run(tree)
+    f = next(r for r in _rows(tree, "fit") if r["window_key"] == fr.window_key(tree.clean))
+    assert f["pulse_source"] == "table" and f["rolloff"] == 0.35
+
+
+def test_failed_fit_never_falls_back(tree):
+    regs = batch.Registrations(tree.data / "b4" / "t3_shadow")
+    pulse, _ = fr.pulse_for({}, "b4", 7)
+    v2, fit = fr.replay_one(tree.noise, regs, pulse, False)
+    assert not v2["found"] and not fit["found"]
+    assert fit["reason"] == "fit_no_seed" and fit["delay_s"] is None
+
+
+def test_split_columns(tree):
+    regs = batch.Registrations(tree.data / "b4" / "t3_shadow")
+    pulse, _ = fr.pulse_for(fr.load_pulses(tree.pulse), "b4", 7)
+    _, fit = fr.replay_one(tree.clean, regs, pulse, True)
+    assert fit["split_delta_s"] is not None and fit["split_sigma_s"] > 0
+
+
+def _tree_listing(root):
+    return sorted((str(p.relative_to(root)), p.stat().st_mtime_ns)
+                  for p in root.rglob("*"))
+
+
+def test_window_dir_untouched(tree):
+    before = _tree_listing(tree.data)
+    _run(tree)
+    _build(tree)
+    assert _tree_listing(tree.data) == before
+
+
+def test_resume_no_duplicates(tree):
+    _run(tree, "--limit", "2")
+    manifest = tree.out / "consumed-b4.txt"
+    assert len(manifest.read_text().splitlines()) == 2
+    _run(tree)
+    lines = manifest.read_text().splitlines()
+    assert len(lines) == 3 and len(set(lines)) == 3
+    _build(tree)
+    for arm in ("v2", "fit", "fit-all"):
+        assert len(_csv(tree, arm)) == 3
+    # A kill between flush and manifest: a row with no manifest line.
+    v2 = tree.out / "rows" / "b4.v2.jsonl"
+    fit = tree.out / "rows" / "b4.fit.jsonl"
+    for p in (v2, fit):
+        p.write_text(p.read_text() + p.read_text().splitlines()[0] + "\n")
+    manifest.write_text("\n".join(lines[1:]) + "\n")
+    _run(tree)
+    _build(tree)
+    for arm in ("v2", "fit", "fit-all"):
+        rows = _csv(tree, arm)
+        assert len(rows) == 3 and len({r["window_key"] for r in rows}) == 3
+    assert len(manifest.read_text().splitlines()) == 3
+
+
+def test_same_name_two_days(tree):
+    day2 = tree.sq / "radiod0" / "20261103"
+    day2.mkdir()
+    shutil.copy(tree.clean, day2 / tree.clean.name)
+    _run(tree, "--split-every", "0")
+    keys = [r["window_key"] for r in _rows(tree, "v2")]
+    assert len(keys) == 4 and len(set(keys)) == 4
+    assert len((tree.out / "consumed-b4.txt").read_text().splitlines()) == 4
+    _build(tree)
+    assert len(_csv(tree, "fit")) == 4
+
+
+def test_space_guard(tree, monkeypatch):
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: types.SimpleNamespace(
+        total=10**12, used=10**12 - 10**9, free=10**9))
+    with pytest.raises(SystemExit):
+        _run(tree)
+    assert not tree.out.exists()
+
+
+def test_unpaired_tag(tree):
+    # A window only the fit finds: the echo (v2 refuses it as ambiguous).
+    _run(tree)
+    _build(tree)
+    echo, noise = fr.window_key(tree.echo), fr.window_key(tree.noise)
+    by = {arm: {r["window_key"]: r for r in _csv(tree, arm)}
+          for arm in ("v2", "fit", "fit-all")}
+    assert "unpaired" in by["v2"][echo]["excluded"]
+    assert "unpaired" in by["fit"][echo]["excluded"]
+    assert "unpaired" not in by["fit-all"][echo]["excluded"]
+    for arm in by:
+        assert "unpaired" not in by[arm][noise]["excluded"]
+    assert any(p.is_symlink() for p in (tree.out / "arms" / "fit" / "b4").glob("*.jsonl"))
