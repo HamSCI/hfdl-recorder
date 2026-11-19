@@ -294,14 +294,34 @@ def test_split_burst_rule_applies_within_sampled_list(tree, monkeypatch):
     assert "split_delta_s" not in fit[fr.window_key(w[2])]
 
 
-_CPU = ("v2_cpu_s", "fit_cpu_s")      # process time: differs between any two runs
+_CPU = ("v2_cpu_s", "fit_cpu_s")
 
 
-def _strip_cpu(row):
-    return {k: v for k, v in row.items() if k not in _CPU}
+def _cut_cpu_csv(path):
+    """Raw CSV text with the two cpu columns cut by header index."""
+    import io
+    with open(path, newline="") as f:
+        rows = list(csv.reader(f))
+    drop = {rows[0].index(c) for c in _CPU if c in rows[0]}
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\n").writerows(
+        [v for i, v in enumerate(r) if i not in drop] for r in rows)
+    return buf.getvalue()
+
+
+def _cut_cpu_line(line):
+    import re
+    return re.sub(r', "(?:v2|fit)_cpu_s": [^,}]+', "", line)
 
 
 def test_sample_one_is_identical_to_no_sample(tree):
+    """--sample 1 and no --sample give the same files, compared as text.
+
+    Excluded: v2_cpu_s and fit_cpu_s, process times that differ between any
+    two runs.  CSVs lose those columns by header index; JSONL lines lose those
+    two fields by regex on the raw text.  Column and key order, number
+    formatting and every other character must match.
+    """
     import copy
     other = copy.copy(tree)
     other.out = tree.out.parent / "out1"
@@ -310,15 +330,21 @@ def test_sample_one_is_identical_to_no_sample(tree):
     _build(tree)
     _build(other, "--sample", "1")
     assert (tree.out / "sample.txt").read_text() == (other.out / "sample.txt").read_text()
-    for arm in ("v2", "fit"):
-        a, b = _rows(tree, arm), _rows(other, arm)
-        assert [_strip_cpu(r) for r in a] == [_strip_cpu(r) for r in b]
-        assert [r["window_key"] for r in a] == [r["window_key"] for r in b]
     assert ((tree.out / "consumed-b4.txt").read_bytes()
             == (other.out / "consumed-b4.txt").read_bytes())
+    for arm in ("v2", "fit"):
+        ra, rb = _rows(tree, arm), _rows(other, arm)
+        assert [list(r) for r in ra] == [list(r) for r in rb]
+        la = (tree.out / "rows" / f"b4.{arm}.jsonl").read_text().splitlines()
+        lb = (other.out / "rows" / f"b4.{arm}.jsonl").read_text().splitlines()
+        assert len(la) == len(lb) == 3
+        assert [_cut_cpu_line(s) for s in la] == [_cut_cpu_line(s) for s in lb]
+        assert all("_cpu_s" not in _cut_cpu_line(s) for s in la)
     for arm in ("v2", "fit", "fit-all"):
-        a, b = _csv(tree, arm), _csv(other, arm)
-        assert [_strip_cpu(r) for r in a] == [_strip_cpu(r) for r in b]
+        name = Path("arms") / arm / "b4" / "squitter-part1.csv"
+        assert _cut_cpu_csv(tree.out / name) == _cut_cpu_csv(other.out / name)
+        has = set(_CPU) & set(_csv(tree, arm)[0])
+        assert has == (set(_CPU) if arm != "v2" else set())    # the cut had work to do
 
 
 def test_build_sample_drops_unsampled_rows_from_all_arms(tree, monkeypatch):
