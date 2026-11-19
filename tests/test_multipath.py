@@ -361,3 +361,57 @@ def test_fit_speedups_bit_identical(monkeypatch, paths, snr, seed, ppm):
     assert new.ok
     _same(new, old)
     assert len(new.paths) >= 2 or snr < 10
+
+
+def _model_pair():
+    x = _multi(0.0, [(0.0, 1.0, 0.0)], 30, 21)
+    s = _seed(x)
+    assert s.found, s.reason
+    args = (x, FS, s.m1_shift, "all", ks.Pulse())
+    return mp._Model(*args), _OldModel(*args)
+
+
+def _bits(t):
+    return [None if v is None else v.tobytes() for v in t]
+
+
+def test_template_memo_keys_and_eviction():
+    new, old = _model_pair()
+    a1 = float(new.P0) + 3.25
+    # the rate is part of the key: same anchor and A1, two rates
+    r1 = new.g(a1, 10.0, True)
+    r2 = new.g(a1, 80.0, True)
+    assert _bits(r1) == _bits(old.g(a1, 10.0, True))
+    assert _bits(r2) == _bits(old.g(a1, 80.0, True))
+    assert r1[0].tobytes() != r2[0].tobytes()
+    assert r1[1].tobytes() != r2[1].tobytes()   # gp alone does not depend on the rate
+    # a repeat returns what the first call computed
+    assert _bits(new.g(a1, 10.0, True)) == _bits(old.g(a1, 10.0, True))
+    # a plain call, then a deriv call, returns a real dg and gp
+    a2 = a1 + 0.5
+    g0, d0, p0 = new.g(a2, 10.0, False)
+    assert d0 is None and p0 is None
+    g1, d1, p1 = new.g(a2, 10.0, True)
+    assert d1 is not None and p1 is not None
+    assert _bits((g1, d1, p1)) == _bits(old.g(a2, 10.0, True))
+    assert g0.tobytes() == g1.tobytes()
+    # a different anchor gives different arrays, equal to the old model's
+    before = new.g(a1, 10.0, True)
+    new.anchor(40.0)
+    old.anchor(40.0)
+    after = new.g(a1, 10.0, True)
+    assert _bits(after) == _bits(old.g(a1, 10.0, True))
+    assert after[0].tobytes() != before[0].tobytes()
+    new.anchor(0.0)
+    old.anchor(0.0)
+    assert _bits(new.g(a1, 10.0, True)) == _bits(before)
+    # the arrays are read-only
+    for v in after + r1:
+        assert not v.flags.writeable
+    # eviction: overflow the memo, then recheck an early key
+    first = new.g(a1, 10.0, True)
+    for i in range(mp._TPL_MAX + 4):
+        new.g(a1 + 0.01 * (i + 1), 10.0, True)
+    assert len(new._tpl) <= mp._TPL_MAX and len(new._ramps) <= mp._TPL_MAX
+    again = new.g(a1, 10.0, True)
+    assert _bits(again) == _bits(first) == _bits(old.g(a1, 10.0, True))
