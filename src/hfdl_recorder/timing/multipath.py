@@ -88,6 +88,7 @@ _ZERO_RUN = 4               # this many exact zeros in a row is a gap
 _CACHE_MAX = 48             # templates: the 25-rate coarse grid and anchors
 _REANCHOR_PPM = 0.5         # a refinement ends with the rate this near its anchor
 _SEARCH_ROUNDS = 3          # grow-then-prune passes at most
+_TPL_MAX = 16               # per model: remembered templates and phase ramps
 
 _cache: dict = {}
 
@@ -205,6 +206,10 @@ class _Model:
         self.gap = np.zeros(self.n, dtype=bool)
         for a, b in zr:
             self.gap[a:b] = True
+        self._w_ramp = -2j * np.pi * self.nu             # phase ramp, per unit shift
+        self._w_deriv = 2j * np.pi * self.nu             # A1 derivative weight
+        self._ramps: dict = {}                           # a1 -> ramp (LRU, this model)
+        self._tpl: dict = {}                             # (anchor, a1, ppm) -> g, dg, gp
         self.ppm_ref = None
         self.anchor(0.0)
 
@@ -227,20 +232,52 @@ class _Model:
         d = float(ppm) - self.ppm_ref
         return self.S if d == 0 else self.S + d * self.SD
 
+    def _ramp(self, a1: float) -> np.ndarray:
+        ramp = self._ramps.pop(a1, None)
+        if ramp is None:
+            ramp = np.exp(self._w_ramp * (a1 - self.P0))
+            ramp.setflags(write=False)
+            while len(self._ramps) >= _TPL_MAX:
+                self._ramps.pop(next(iter(self._ramps)))
+        self._ramps[a1] = ramp
+        return ramp
+
     def g(self, a1: float, ppm: float, deriv: bool):
         """g(n - a1) and, with deriv, its derivative in n (per sample) and
-        in ppm."""
+        in ppm.
+
+        Remembers the last ``_TPL_MAX`` (anchor, a1, rate) results of this
+        model; the arrays are read-only and go when the model does.  A
+        repeated call returns the very arrays the first one computed."""
+        key = (self.ppm_ref, float(a1), float(ppm))
+        hit = self._tpl.pop(key, None)
+        if hit is not None and (hit[1] is not None or not deriv):
+            self._tpl[key] = hit
+            return hit if deriv else (hit[0], None, None)
         S = self.spec(ppm)
-        ramp = np.exp(-2j * np.pi * self.nu * (a1 - self.P0))
-        g = np.fft.ifft(S * ramp)[: self.n]
-        if not deriv:
-            return g, None, None
-        dg = np.fft.ifft(S * ramp * (2j * np.pi * self.nu))[: self.n]
-        gp = np.fft.ifft(self.SD * ramp)[: self.n]
-        return g, dg, gp
+        ramp = self._ramp(float(a1))
+        Sr = S * ramp
+        g = np.fft.ifft(Sr)[: self.n]
+        if deriv:
+            dg = np.fft.ifft(Sr * self._w_deriv)[: self.n]
+            gp = np.fft.ifft(self.SD * ramp)[: self.n]
+        else:
+            dg = gp = None
+        for v in (g, dg, gp):
+            if v is not None:
+                v.setflags(write=False)
+        out = (g, dg, gp)
+        while len(self._tpl) >= _TPL_MAX:
+            self._tpl.pop(next(iter(self._tpl)))
+        self._tpl[key] = out
+        return out
 
     def rot(self, f: float) -> np.ndarray:
         return np.exp(2j * np.pi * f * (self.idx - self.n_c) / self.fs)
+
+    def rot_m(self, f: float, m: np.ndarray) -> np.ndarray:
+        """``rot(f)[m]`` computed on the mask's samples only."""
+        return np.exp(2j * np.pi * f * (self.idx[m] - self.n_c) / self.fs)
 
     def mask(self, a1s, ppm: float) -> np.ndarray:
         """Indices of the samples the fit uses."""
@@ -268,7 +305,7 @@ def _evaluate(model: _Model, theta, K, m, deriv: bool):
     dppm = np.zeros(len(m), dtype=complex)
     for a1, f, ar, ai in p:
         g, dg, gp = model.g(a1, ppm, deriv)
-        r = model.rot(f)[m]
+        r = model.rot_m(f, m)
         g = g[m]
         amp = complex(ar, ai)
         s = amp * g * r
@@ -291,7 +328,7 @@ def _amplitudes(model: _Model, p, ppm, m, which=None) -> np.ndarray:
     target = model.x[m].copy()
     cols = []
     for k, (a1, f, ar, ai) in enumerate(p):
-        s = model.g(a1, ppm, False)[0][m] * model.rot(f)[m]
+        s = model.g(a1, ppm, False)[0][m] * model.rot_m(f, m)
         if k in which:
             cols.append(s)
         else:

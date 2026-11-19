@@ -310,3 +310,54 @@ def test_mutation_wrong_pulse_fails():
         broken += (not wrong.ok or len(wrong.paths) > 1
                    or abs(wrong.paths[wrong.ref].delay_s - d) > 5e-6)
     assert broken >= 3, broken
+
+
+# ---- Task 10c: fit speedups must not change one bit ----------------------
+
+class _OldModel(mp._Model):
+    """The model as it was before the template cache and masked rotation."""
+
+    def g(self, a1, ppm, deriv):
+        S = self.spec(ppm)
+        ramp = np.exp(-2j * np.pi * self.nu * (a1 - self.P0))
+        g = np.fft.ifft(S * ramp)[: self.n]
+        if not deriv:
+            return g, None, None
+        dg = np.fft.ifft(S * ramp * (2j * np.pi * self.nu))[: self.n]
+        gp = np.fft.ifft(self.SD * ramp)[: self.n]
+        return g, dg, gp
+
+    def rot_m(self, f, m):
+        return self.rot(f)[m]
+
+
+def _same(a, b):
+    assert a.ok == b.ok and a.reason == b.reason
+    assert len(a.paths) == len(b.paths)
+    assert (a.ref, a.strongest, a.n_mask, a.segments) == (b.ref, b.strongest, b.n_mask, b.segments)
+    for f in ("noise_sigma", "resid_ratio", "clock_ppm", "clock_sigma_ppm"):
+        assert getattr(a, f).hex() == getattr(b, f).hex(), f
+    for p, q in zip(a.paths, b.paths):
+        for f in ("a1_s", "delay_s", "arrival_offset_s", "doppler_hz", "snr_db", "sigma_s"):
+            assert getattr(p, f).hex() == getattr(q, f).hex(), f
+        assert (p.amp.real.hex(), p.amp.imag.hex()) == (q.amp.real.hex(), q.amp.imag.hex())
+        assert p.confirmed == q.confirmed
+    assert np.array_equal(a.mask, b.mask)
+
+
+@pytest.mark.parametrize("paths,snr,seed,ppm", [
+    ([(0.0, 1.0, 0.0), (0.8e-3, 0.5, 0.5)], 30, 11, 0.0),
+    ([(0.0, 1.0, 0.0), (0.8e-3, 0.5, 0.5)], 15, 12, 200.0),
+    ([(0.0, 1.0, 0.2), (0.6e-3, 0.6, -0.4), (2.5e-3, 0.4, 0.7)], 25, 13, 0.0),
+    ([(0.0, 1.0, 0.0), (1.2e-3, 0.7, 0.3)], 8, 14, -150.0),
+])
+def test_fit_speedups_bit_identical(monkeypatch, paths, snr, seed, ppm):
+    x = _multi(0.0, paths, snr, seed, clock_ppm=ppm)
+    s = _seed(x)
+    assert s.found, s.reason
+    new = mp.fit_paths(x, FS, T0, NOMINAL, s)
+    monkeypatch.setattr(mp, "_Model", _OldModel)
+    old = mp.fit_paths(x, FS, T0, NOMINAL, s)
+    assert new.ok
+    _same(new, old)
+    assert len(new.paths) >= 2 or snr < 10
