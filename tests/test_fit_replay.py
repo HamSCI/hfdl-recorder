@@ -56,8 +56,8 @@ def _run(t, *extra):
                     str(t.out), "--pulse", str(t.pulse), "--workers", "1", *extra])
 
 
-def _build(t):
-    return fr.main(["build", "--out", str(t.out), "--data", str(t.data)])
+def _build(t, *extra):
+    return fr.main(["build", "--out", str(t.out), "--data", str(t.data), *extra])
 
 
 def _rows(t, arm):
@@ -249,3 +249,75 @@ def test_unpaired_tag(tree):
     for arm in by:
         assert "unpaired" not in by[arm][noise]["excluded"]
     assert any(p.is_symlink() for p in (tree.out / "arms" / "fit" / "b4").glob("*.jsonl"))
+
+
+# ---- --sample N ---------------------------------------------------------
+
+def _only(monkeypatch, *paths):
+    keep = {fr.window_key(p) for p in paths}
+    monkeypatch.setattr(fr, "in_sample", lambda key, n: key in keep)
+
+
+def test_in_sample_deterministic_and_close_to_one_in_n():
+    keys = [f"radiod0/20261103/gs{i % 7}-{i}-{i}.npz" for i in range(10000)]
+    first = [fr.in_sample(k, 4) for k in keys]
+    assert first == [fr.in_sample(k, 4) for k in keys]
+    assert 2200 <= sum(first) <= 2800
+    assert all(fr.in_sample(k, 1) for k in keys)
+    import hashlib
+    k = keys[0]
+    assert fr.in_sample(k, 4) == (
+        int(hashlib.sha256(k.encode()).hexdigest()[:16], 16) % 4 == 0)
+
+
+def test_run_sample_times_only_sampled(tree, monkeypatch):
+    _only(monkeypatch, tree.echo)
+    _run(tree, "--sample", "3")
+    for arm in ("v2", "fit"):
+        assert [r["window_key"] for r in _rows(tree, arm)] == [fr.window_key(tree.echo)]
+    lines = (tree.out / "consumed-b4.txt").read_text().splitlines()
+    assert lines == [str(tree.echo)]
+    assert (tree.out / "sample.txt").read_text().strip() == "3"
+
+
+def test_split_burst_rule_applies_within_sampled_list(tree, monkeypatch):
+    _only(monkeypatch, tree.echo, tree.noise)
+    _run(tree, "--sample", "2", "--split-every", "1")
+    fit = {r["window_key"]: r for r in _rows(tree, "fit")}
+    assert set(fit) == {fr.window_key(tree.echo), fr.window_key(tree.noise)}
+    assert "split_delta_s" in fit[fr.window_key(tree.echo)]
+    # Index 0 of the sampled list splits, whatever its place among all windows.
+    _run(tree, "--sample", "2", "--split-every", "2", "--limit", "0")   # no-op resume
+    sampled = fr.sampled_windows(fr.list_windows(tree.data, "b4"), 2)
+    assert [p for p in sampled] == sorted([tree.echo, tree.noise])
+
+
+def test_build_sample_drops_unsampled_rows_from_all_arms(tree, monkeypatch):
+    _run(tree)                                    # the pilot: every window, no sample
+    (tree.out / "sample.txt").unlink()            # a pilot has no sample.txt
+    _only(monkeypatch, tree.clean, tree.echo)
+    assert _build(tree, "--sample", "2") == 0
+    want = {fr.window_key(tree.clean), fr.window_key(tree.echo)}
+    for arm in ("v2", "fit", "fit-all"):
+        assert {r["window_key"] for r in _csv(tree, arm)} == want
+
+
+def test_mismatched_sample_refuses_run_and_build(tree):
+    _run(tree, "--sample", "4", "--limit", "1")
+    for call in (lambda: _run(tree, "--sample", "2"), lambda: _run(tree),
+                 lambda: _build(tree, "--sample", "2"), lambda: _build(tree)):
+        with pytest.raises(SystemExit) as e:
+            call()
+        msg = str(e.value)
+        assert "4" in msg and "sample" in msg
+    with pytest.raises(SystemExit) as e:
+        _run(tree, "--sample", "2")
+    assert "4" in str(e.value) and "2" in str(e.value)
+    _run(tree, "--sample", "4")                   # same N resumes
+
+
+def test_missing_sample_txt_is_unset(tree):
+    _run(tree, "--limit", "1")                    # an old pilot: no sample.txt yet
+    (tree.out / "sample.txt").unlink()
+    _run(tree, "--sample", "1")
+    assert (tree.out / "sample.txt").read_text().strip() == "1"

@@ -2,8 +2,8 @@
 """Streaming replay: time every saved window with analyser v2 and the multi-path fit.
 
     fit_replay.py run   --data DIR --station b4 --out OUT --pulse pulse.toml
-                        [--workers 4] [--split-every 10] [--limit N]
-    fit_replay.py build --out OUT --data DIR
+                        [--workers 4] [--split-every 10] [--limit N] [--sample N]
+    fit_replay.py build --out OUT --data DIR [--sample N]
 
 ``run`` walks ``DIR/<station>/squitters/*/*/*.npz`` in sorted order and times
 each window twice: the v2 row is the batch's own row, the fit row takes its
@@ -11,7 +11,11 @@ delay from the earliest confirmed path of ``fit_paths``.  Rows append to
 ``OUT/rows/<station>.{v2,fit}.jsonl``.  Every 100 windows both files are
 flushed and fsynced, and only then do the windows' absolute paths join
 ``OUT/consumed-<station>.txt``; a run killed in between repeats those windows,
-and ``build`` keeps the last row per window key.  ``build`` writes
+and ``build`` keeps the last row per window key.  ``--sample N`` keeps one window in N, chosen by a fixed hash of the window
+key (``in_sample``); ``run`` never times the others and ``build`` drops their
+rows.  The first ``run`` writes N to ``OUT/sample.txt``; a different N later
+refuses, in ``run`` and in ``build``.  A missing file counts as unset.
+``build`` writes
 ``OUT/arms/{v2,fit,fit-all}/<station>/squitter-part1.csv`` and links the
 station's T3 shadow files beside each.  Devbox only; it never writes under
 ``DIR``.
@@ -24,6 +28,7 @@ os.environ["OMP_NUM_THREADS"] = "1"
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import math
 import shutil
@@ -49,6 +54,35 @@ MAX_WORKERS = 4
 DEFAULT_FAMILY = "rrc"
 DEFAULT_ROLLOFF = 0.31
 FAMILIES = ("rc", "rrc")
+
+
+def in_sample(window_key: str, n: int) -> bool:
+    """True for a fixed 1-in-n subset of window keys; n = 1 keeps every one."""
+    return int(hashlib.sha256(window_key.encode()).hexdigest()[:16], 16) % n == 0
+
+
+def sampled_windows(windows: list[Path], n: int) -> list[Path]:
+    return [p for p in windows if in_sample(window_key(p), n)]
+
+
+def check_sample(out: Path, n: int, write: bool) -> None:
+    """Refuse when ``out/sample.txt`` holds another N; ``write`` records n
+    when the file is missing (an unset pilot directory)."""
+    if n < 1:
+        raise SystemExit(f"--sample must be at least 1, got {n}")
+    f = Path(out) / "sample.txt"
+    try:
+        have = int(f.read_text().strip())
+    except FileNotFoundError:
+        have = None
+    except ValueError:
+        raise SystemExit(f"{f} does not hold an integer; fix or remove it")
+    if have is not None and have != n:
+        raise SystemExit(f"sample mismatch: {f} holds N={have}, this call has "
+                         f"--sample {n}; use --sample {have} or a new --out")
+    if have is None and write:
+        Path(out).mkdir(parents=True, exist_ok=True)
+        f.write_text(f"{n}\n")
 
 
 def check_space(path, start: bool) -> None:
@@ -262,9 +296,11 @@ def _dump(f, rows: list[dict]) -> None:
 
 
 def run(data: Path, station: str, out: Path, pulse_path: Path, workers: int = 4,
-        split_every: int = 10, limit: int | None = None) -> int:
+        split_every: int = 10, limit: int | None = None,
+        sample: int = 1) -> int:
     data, out = Path(data), Path(out)
     check_space(out, True)
+    check_sample(out, sample, write=False)
     for gs in load_pulses(pulse_path).get(station, {}):
         pulse_for(load_pulses(pulse_path), station, gs)    # raises on a bad entry
     rows_dir = out / "rows"
@@ -272,7 +308,8 @@ def run(data: Path, station: str, out: Path, pulse_path: Path, workers: int = 4,
     for arm in ("v2", "fit"):
         _truncate_to_newline(rows_dir / f"{station}.{arm}.jsonl")
     manifest = out / f"consumed-{station}.txt"
-    windows = list_windows(data, station)
+    check_sample(out, sample, write=True)
+    windows = sampled_windows(list_windows(data, station), sample)
     done = _consumed(manifest)
     todo = [(str(p), split_every > 0 and i % split_every == 0)
             for i, p in enumerate(windows) if window_key(p) not in done]
@@ -364,14 +401,17 @@ def _tag_unpaired(row: dict) -> dict:
     return row
 
 
-def build(out: Path, data: Path) -> int:
+def build(out: Path, data: Path, sample: int = 1) -> int:
     from hfdl_recorder.timing.batch import _write_csv
     out, data = Path(out), Path(data)
+    check_sample(out, sample, write=False)
     stations = sorted(p.name[:-len(".v2.jsonl")]
                       for p in (out / "rows").glob("*.v2.jsonl"))
     for st in stations:
         v2, bad2 = _read_rows(out / "rows" / f"{st}.v2.jsonl")
         fit, badf = _read_rows(out / "rows" / f"{st}.fit.jsonl")
+        v2 = {k: r for k, r in v2.items() if in_sample(k, sample)}
+        fit = {k: r for k, r in fit.items() if in_sample(k, sample)}
         keys = sorted(set(v2) & set(fit))
         one_arm = len(set(v2) ^ set(fit))
         print(f"{st}: skipped {bad2} unparsable v2 lines, {badf} fit lines; "
@@ -407,14 +447,16 @@ def main(argv=None) -> int:
     r.add_argument("--workers", type=int, default=4)
     r.add_argument("--split-every", type=int, default=10)
     r.add_argument("--limit", type=int, default=None)
+    r.add_argument("--sample", type=int, default=1)
     b = sub.add_parser("build")
     b.add_argument("--out", required=True)
     b.add_argument("--data", required=True)
+    b.add_argument("--sample", type=int, default=1)
     a = ap.parse_args(argv)
     if a.cmd == "run":
         return run(Path(a.data), a.station, Path(a.out), Path(a.pulse),
-                   a.workers, a.split_every, a.limit)
-    return build(Path(a.out), Path(a.data))
+                   a.workers, a.split_every, a.limit, a.sample)
+    return build(Path(a.out), Path(a.data), a.sample)
 
 
 if __name__ == "__main__":
