@@ -93,3 +93,38 @@ def test_marks_name_every_failing_case():
     assert "failing 8" in detail
     for i in range(8):
         assert f"extra_{i} ({0.5 + 0.01 * i:.2f})" in detail
+
+
+def test_case_filter_selects_exactly_the_named_cases():
+    names = ["n1_snr20", "n2_snr20_sp0.8_a0.5_d0.5_weaker_later"]
+    got = fs.select_cases(fs.grid(), names)
+    assert [c["case"] for c in got] == names
+    with pytest.raises(ValueError, match="n1_snr99"):
+        fs.select_cases(fs.grid(), ["n1_snr20", "n1_snr99"])
+
+
+def test_s4_case_list_is_derived():
+    names = fs.s4_case_names()
+    assert len(names) == 101
+    assert sum(n.startswith("n1_") for n in names) == 5 and "n1_snr-10" not in names
+
+
+def test_unknown_case_is_an_error_naming_it(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        fs.main(["run", "--out", str(tmp_path), "--cases", "n1_snr20,nope_x"])
+    assert "nope_x" in capsys.readouterr().err
+    assert not (tmp_path / "cases.csv").exists()
+
+
+def test_restricted_run_reports_other_marks_not_run(tmp_path):
+    lst = tmp_path / "list.txt"
+    lst.write_text("n1_snr20\n")
+    out = tmp_path / "o"
+    rc = fs.main(["run", "--out", str(out), "--seeds", "2", "--workers", "1",
+                  "--cases-from", str(lst)])
+    assert rc == 0
+    md = (out / "synth.md").read_text()
+    for m in ("S1", "S2", "S3"):
+        assert f"- {m}: NOT RUN" in md
+    assert "- S4:" in md and "- S4: NOT RUN" not in md
+    assert len(fs.read_trials(out / "cases.csv")) == 2

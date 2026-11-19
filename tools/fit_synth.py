@@ -217,13 +217,40 @@ def _ok(x, lo=-math.inf, hi=math.inf) -> bool:
     return math.isfinite(x) and lo <= x <= hi
 
 
+def _is_s1(r) -> bool:
+    return (r["n_true"] == 2 and r["snr_db"] == 20
+            and r["spacing_ms"] >= 0.5 and r["amp2"] >= 0.3)
+
+
+def _is_s4(r) -> bool:
+    """S4's cases: one path at SNR 0 dB and above, and S1's cases."""
+    return (r["n_true"] == 1 and r["snr_db"] >= 0) or _is_s1(r)
+
+
+def s4_case_names() -> list[str]:
+    """Names of the grid's S4 cases, in grid order."""
+    return [c["case"] for c in grid() if _is_s4(c)]
+
+
 def _s1_rows(summary):
-    return [r for r in summary if r["n_true"] == 2 and r["snr_db"] == 20
-            and r["spacing_ms"] >= 0.5 and r["amp2"] >= 0.3]
+    return [r for r in summary if _is_s1(r)]
 
 
-def marks(summary: list[dict]) -> list[tuple[str, bool, str]]:
-    """The four synthetic pass marks (spec section 1): (name, passed, detail)."""
+def marks(summary: list[dict], only: tuple[str, ...] | None = None
+          ) -> list[tuple[str, bool | None, str]]:
+    """The four synthetic pass marks (spec section 1): (name, passed, detail).
+
+    With ``only``, a mark outside it comes back ``(name, None, "not run")``:
+    a restricted run lacks the case sets those marks need.
+    """
+    out = _marks(summary)
+    if only is None:
+        return out
+    return [m if m[0] in only else (m[0], None, "not run: needs the full case set")
+            for m in out]
+
+
+def _marks(summary: list[dict]) -> list[tuple[str, bool, str]]:
     out = []
 
     s1 = _s1_rows(summary)
@@ -250,7 +277,7 @@ def marks(summary: list[dict]) -> list[tuple[str, bool, str]]:
                 f"false-extra > 5 % at SNR {sorted(extra)}; "
                 f"rms > 1.2 x v2 at SNR {sorted(worse)}"))
 
-    h = [r for r in one if r["snr_db"] >= 0] + s1
+    h = [r for r in summary if _is_s4(r)]
     bad = [(r["case"], r["honesty"]) for r in h
            if not _ok(r["honesty"], 0.7, 1.5)]
     out.append(("S4", bool(h) and not bad,
@@ -266,7 +293,8 @@ def _us(v) -> str:
     return "nan" if not math.isfinite(v) else f"{v * 1e6:.1f}"
 
 
-def write_report(out: Path, trials: list[dict]) -> None:
+def write_report(out: Path, trials: list[dict],
+                 only_marks: tuple[str, ...] | None = None) -> None:
     summ = summarise(trials)
     with open(out / "summary.csv", "w", newline="") as f:
         w = csv.writer(f)
@@ -278,9 +306,13 @@ def write_report(out: Path, trials: list[dict]) -> None:
     cpu = [t["cpu_s"] for t in trials]
     L = ["# Synthetic grid: multi-path fit against analyser v2", "",
          f"{len(trials)} trials, {len(summ)} cases, 0 ppm clock rate. "
-         f"Median cpu per fit {_median(cpu):.2f} s.", "", "## Marks", ""]
-    for name, ok, detail in marks(summ):
-        L.append(f"- {name}: {'PASS' if ok else 'FAIL'}. {detail}")
+         f"Median cpu per fit {_median(cpu):.2f} s.", ""]
+    if only_marks is not None:
+        L += [f"Restricted run: marks {', '.join(only_marks)} only.", ""]
+    L += ["## Marks", ""]
+    for name, ok, detail in marks(summ, only_marks):
+        word = "NOT RUN" if ok is None else "PASS" if ok else "FAIL"
+        L.append(f"- {name}: {word}. {detail}")
     L += ["", "## One path", "",
           "| SNR dB | n | v2 found | count_correct | false extra | fit rms us | "
           "v2 rms us | honesty | cpu s |", "|---|---|---|---|---|---|---|---|---|"]
@@ -289,10 +321,11 @@ def write_report(out: Path, trials: list[dict]) -> None:
                  f"{r['count_correct']:.2f} | {r['false_extra']:.2f} | "
                  f"{_us(r['rms_err_s'][0])} | {_us(r['v2_err_earliest_s'])} | "
                  f"{r['honesty']:.2f} | {r['cpu_s']:.2f} |")
-    L += ["", "## Two paths, count_correct by SNR, spacing and amplitude "
-          "(mean over Doppler difference and order)", ""]
     two = [r for r in summ if r["n_true"] == 2]
-    for snr in SNRS:
+    if only_marks is None:
+        L += ["", "## Two paths, count_correct by SNR, spacing and amplitude "
+              "(mean over Doppler difference and order)", ""]
+    for snr in SNRS if only_marks is None else ():
         L += [f"SNR {snr} dB (all returned paths; confirmed-only in brackets)", "",
               "| spacing ms | " + " | ".join(f"a={a}" for a in AMPS) + " |",
               "|---|" + "---|" * len(AMPS)]
@@ -326,13 +359,27 @@ def _free(path: Path) -> int:
     return shutil.disk_usage(path).free
 
 
-def run(out: Path, seeds: int, workers: int, quick: bool) -> int:
+def select_cases(cases: list[dict], names: list[str]) -> list[dict]:
+    """The grid cases named, in grid order; an unknown name raises ValueError."""
+    known = {c["case"] for c in cases}
+    unknown = [n for n in names if n not in known]
+    if unknown:
+        raise ValueError("unknown case name(s): " + ", ".join(unknown))
+    want = set(names)
+    return [c for c in cases if c["case"] in want]
+
+
+def run(out: Path, seeds: int, workers: int, quick: bool,
+        names: list[str] | None = None,
+        only_marks: tuple[str, ...] | None = None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     if _free(out) < MIN_START_FREE_B:
         print(f"refusing to start: {_free(out) / 1e9:.2f} GB free on {out}, "
               f"need {MIN_START_FREE_B / 1e9:.1f}", file=sys.stderr)
         return 2
     cases = quick_grid() if quick else grid()
+    if names is not None:
+        cases = select_cases(cases, names)
     nseeds = 2 if quick else seeds
     path = out / "cases.csv"
     have = {(t["case"], t["seed"]) for t in read_trials(path)}
@@ -373,7 +420,7 @@ def run(out: Path, seeds: int, workers: int, quick: bool) -> int:
                 pool.shutdown(wait=not stopped, cancel_futures=True)
     trials = read_trials(path)
     if trials:
-        write_report(out, trials)
+        write_report(out, trials, only_marks)
     return 3 if stopped else 0
 
 
@@ -385,8 +432,29 @@ def main(argv=None) -> int:
     r.add_argument("--seeds", type=int, default=10)
     r.add_argument("--workers", type=int, default=4)
     r.add_argument("--quick", action="store_true")
+    r.add_argument("--cases", help="comma-separated case names; restricts the grid")
+    r.add_argument("--cases-from", help="file of case names, one per line")
+    r.add_argument("--marks", help="comma-separated marks to judge (default: "
+                   "all, or S4 only when --cases/--cases-from restrict the grid)")
+    c = sub.add_parser("s4-cases", help="write the S4 case names, one per line")
+    c.add_argument("--out", required=True)
     a = ap.parse_args(argv)
-    return run(Path(a.out), a.seeds, min(a.workers, 4), a.quick)
+    if a.cmd == "s4-cases":
+        Path(a.out).write_text("\n".join(s4_case_names()) + "\n")
+        return 0
+    names = None
+    if a.cases or a.cases_from:
+        names = [n.strip() for n in (a.cases or "").split(",") if n.strip()]
+        if a.cases_from:
+            names += [ln.strip() for ln in Path(a.cases_from).read_text().splitlines()
+                      if ln.strip()]
+        try:
+            select_cases(grid(), names)
+        except ValueError as e:
+            ap.error(str(e))
+    only = tuple(m.strip() for m in a.marks.split(",")) if a.marks else (
+        ("S4",) if names is not None else None)
+    return run(Path(a.out), a.seeds, min(a.workers, 4), a.quick, names, only)
 
 
 if __name__ == "__main__":
