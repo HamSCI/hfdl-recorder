@@ -281,15 +281,44 @@ def test_run_sample_times_only_sampled(tree, monkeypatch):
 
 
 def test_split_burst_rule_applies_within_sampled_list(tree, monkeypatch):
-    _only(monkeypatch, tree.echo, tree.noise)
-    _run(tree, "--sample", "2", "--split-every", "1")
+    # Sorted, the windows are w0, w1, w2.  Sample w1 and w2 with --split-every 2:
+    # counted within the sample, w1 splits and w2 does not.  Counted over all
+    # windows, w1 (index 1) would not split and w2 (index 2) would.
+    w = sorted(fr.list_windows(tree.data, "b4"))
+    assert len(w) == 3
+    _only(monkeypatch, w[1], w[2])
+    _run(tree, "--sample", "2", "--split-every", "2")
     fit = {r["window_key"]: r for r in _rows(tree, "fit")}
-    assert set(fit) == {fr.window_key(tree.echo), fr.window_key(tree.noise)}
-    assert "split_delta_s" in fit[fr.window_key(tree.echo)]
-    # Index 0 of the sampled list splits, whatever its place among all windows.
-    _run(tree, "--sample", "2", "--split-every", "2", "--limit", "0")   # no-op resume
-    sampled = fr.sampled_windows(fr.list_windows(tree.data, "b4"), 2)
-    assert [p for p in sampled] == sorted([tree.echo, tree.noise])
+    assert set(fit) == {fr.window_key(w[1]), fr.window_key(w[2])}
+    assert "split_delta_s" in fit[fr.window_key(w[1])]
+    assert "split_delta_s" not in fit[fr.window_key(w[2])]
+
+
+_CPU = ("v2_cpu_s", "fit_cpu_s")      # process time: differs between any two runs
+
+
+def _strip_cpu(row):
+    return {k: v for k, v in row.items() if k not in _CPU}
+
+
+def test_sample_one_is_identical_to_no_sample(tree):
+    import copy
+    other = copy.copy(tree)
+    other.out = tree.out.parent / "out1"
+    _run(tree)
+    _run(other, "--sample", "1")
+    _build(tree)
+    _build(other, "--sample", "1")
+    assert (tree.out / "sample.txt").read_text() == (other.out / "sample.txt").read_text()
+    for arm in ("v2", "fit"):
+        a, b = _rows(tree, arm), _rows(other, arm)
+        assert [_strip_cpu(r) for r in a] == [_strip_cpu(r) for r in b]
+        assert [r["window_key"] for r in a] == [r["window_key"] for r in b]
+    assert ((tree.out / "consumed-b4.txt").read_bytes()
+            == (other.out / "consumed-b4.txt").read_bytes())
+    for arm in ("v2", "fit", "fit-all"):
+        a, b = _csv(tree, arm), _csv(other, arm)
+        assert [_strip_cpu(r) for r in a] == [_strip_cpu(r) for r in b]
 
 
 def test_build_sample_drops_unsampled_rows_from_all_arms(tree, monkeypatch):

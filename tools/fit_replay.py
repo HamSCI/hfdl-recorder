@@ -10,11 +10,14 @@ each window twice: the v2 row is the batch's own row, the fit row takes its
 delay from the earliest confirmed path of ``fit_paths``.  Rows append to
 ``OUT/rows/<station>.{v2,fit}.jsonl``.  Every 100 windows both files are
 flushed and fsynced, and only then do the windows' absolute paths join
-``OUT/consumed-<station>.txt``; a run killed in between repeats those windows,
-and ``build`` keeps the last row per window key.  ``--sample N`` keeps one window in N, chosen by a fixed hash of the window
-key (``in_sample``); ``run`` never times the others and ``build`` drops their
-rows.  The first ``run`` writes N to ``OUT/sample.txt``; a different N later
-refuses, in ``run`` and in ``build``.  A missing file counts as unset.
+``OUT/consumed-<station>.txt``; a run killed in between repeats those
+windows, and ``build`` keeps the last row per window key.
+
+``--sample N`` keeps one window in N, chosen by a fixed hash of the window
+key (``in_sample``).  ``run`` never times the others and ``build`` drops
+their rows.  The first ``run`` writes N to ``OUT/sample.txt``; a different N
+later refuses, in ``run`` and in ``build``.  A missing file counts as unset.
+
 ``build`` writes
 ``OUT/arms/{v2,fit,fit-all}/<station>/squitter-part1.csv`` and links the
 station's T3 shadow files beside each.  Devbox only; it never writes under
@@ -300,7 +303,7 @@ def run(data: Path, station: str, out: Path, pulse_path: Path, workers: int = 4,
         sample: int = 1) -> int:
     data, out = Path(data), Path(out)
     check_space(out, True)
-    check_sample(out, sample, write=False)
+    check_sample(out, sample, write=False)    # refuse a mismatch before any write
     for gs in load_pulses(pulse_path).get(station, {}):
         pulse_for(load_pulses(pulse_path), station, gs)    # raises on a bad entry
     rows_dir = out / "rows"
@@ -308,7 +311,7 @@ def run(data: Path, station: str, out: Path, pulse_path: Path, workers: int = 4,
     for arm in ("v2", "fit"):
         _truncate_to_newline(rows_dir / f"{station}.{arm}.jsonl")
     manifest = out / f"consumed-{station}.txt"
-    check_sample(out, sample, write=True)
+    check_sample(out, sample, write=True)     # record N once the pulse table is valid
     windows = sampled_windows(list_windows(data, station), sample)
     done = _consumed(manifest)
     todo = [(str(p), split_every > 0 and i % split_every == 0)
@@ -447,7 +450,9 @@ def main(argv=None) -> int:
     r.add_argument("--workers", type=int, default=4)
     r.add_argument("--split-every", type=int, default=10)
     r.add_argument("--limit", type=int, default=None)
-    r.add_argument("--sample", type=int, default=1)
+    r.add_argument("--sample", type=int, default=1,
+                   help="keep 1 window in N; a run without --sample records "
+                        "N=1 in sample.txt")
     b = sub.add_parser("build")
     b.add_argument("--out", required=True)
     b.add_argument("--data", required=True)
