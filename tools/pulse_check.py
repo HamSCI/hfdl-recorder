@@ -41,6 +41,14 @@ FALLBACK_TAKE = 100
 MAX_WINDOWS = 200
 N_DAYS = 2
 N_BOOT = 1000
+# ITU-R M.1458 section 5 ("Pulse shape") defines P(f) as 1 inside
+# (1-b)/2T and cos(pi(2|f|T - 1 + b)/4b) across the transition band: the
+# square root of a raised cosine.  So the transmit pulse is rrc with b = 0.31.
+# The verdict compares in this family because the standard fixes it, not
+# because the data vote for it.
+COMMON_FAMILY = "rrc"
+COMMON_LABEL = "rrc_standard"
+NOMINAL_ROLLOFF = 0.31
 
 SCAN_COLS = ("station", "path", "day", "t0_utc", "gs", "found", "snr_db")
 FIT_COLS = ("station", "gs", "path", "rc_rolloff", "rc_ratio",
@@ -156,8 +164,8 @@ def scan_one(args: tuple) -> dict:
                              float(meta["nominal_utc"]), refuse_ambiguous=False)
         v2 = an.v2_view(s)
         row.update(found=bool(v2.found), snr_db=float(v2.snr_db))
-    except Exception:
-        pass
+    except Exception as e:
+        row["error"] = f"{type(e).__name__}: {e}"
     return row
 
 
@@ -173,13 +181,50 @@ def fit_one(args: tuple) -> dict:
         x, meta = load_window(Path(path))
         fs, t0, nom = float(meta["fs"]), float(meta["t0_utc"]), float(meta["nominal_utc"])
         s = an.time_squitter(x, fs, t0, nom, refuse_ambiguous=False)
-        if s.found:
+        if not s.found:
+            row["error"] = "NoSeed: version 2 found no arrival"
+        else:
             for fam, (p, ratio) in best_per_family(x, fs, t0, nom, s).items():
                 row[f"{fam}_rolloff"] = p.rolloff
                 row[f"{fam}_ratio"] = ratio
-    except Exception:
-        pass
+            if not (math.isfinite(row["rc_ratio"]) and math.isfinite(row["rrc_ratio"])):
+                row["error"] = "FitNotConverged: no grid point converged for a family"
+    except Exception as e:
+        row["error"] = f"{type(e).__name__}: {e}"
     return row
+
+
+def _scan_failed(r: dict) -> bool:
+    """A scan row an exception left behind: no ground station read, or no
+    SNR (a clean 'not found' still carries its SNR)."""
+    return r["gs"] < 0 or (not r["found"] and not math.isfinite(r["snr_db"]))
+
+
+def count_failures(scan: list[dict], fits: list[dict]) -> dict:
+    """Re-run the failed windows in this process and tally why they failed.
+
+    Failures repeat, so a re-run names them; it costs only the failed rows.
+    Returns {"scan": (n_rows, {type: (count, first_message)}), "fit": ...}.
+    """
+    out = {}
+    for kind, fn, rows, bad in (
+            ("scan", scan_one, scan, _scan_failed),
+            ("fit", fit_one, fits,
+             lambda r: not (math.isfinite(r["rc_ratio"]) and math.isfinite(r["rrc_ratio"])))):
+        tally: dict = {}
+        for r in rows:
+            if not bad(r):
+                continue
+            if kind == "scan":
+                again = fn((r["station"], r["day"], r["path"]))
+            else:
+                again = fn((r["station"], r["gs"], r["path"]))
+            err = again.get("error", "Unreproduced: the re-run succeeded")
+            typ, _, msg = err.partition(": ")
+            n, first = tally.get(typ, (0, msg))
+            tally[typ] = (n + 1, first)
+        out[kind] = (len(rows), tally)
+    return out
 
 
 # ---- selection and summary ----------------------------------------------
@@ -215,67 +260,116 @@ def bootstrap_ci(v, seed: int = 0) -> tuple[float, float, float]:
             float(np.percentile(meds, 97.5)))
 
 
-def summarise(sel: dict, fits: list[dict]) -> dict:
-    """{(station, gs): dict(family, rolloff, ci_lo, ci_hi, n, snr_floor, ...)}."""
+def _usable(sel: dict, fits: list[dict]) -> dict:
     by_path = {f["path"]: f for f in fits}
     out = {}
-    for (st, gs), (paths, floor, fallback) in sorted(sel.items()):
+    for key, (paths, floor, fallback) in sorted(sel.items()):
         rows = [by_path[p] for p in paths if p in by_path]
         rows = [r for r in rows if math.isfinite(r["rc_ratio"])
                 and math.isfinite(r["rrc_ratio"])]
-        if not rows:
-            continue
+        if rows:
+            out[key] = (rows, len(paths), floor, fallback)
+    return out
+
+
+def window_wins(usable: dict) -> tuple[int, int]:
+    """(rc_wins, rrc_wins) over every fitted window; information only."""
+    rc = sum(r["rc_ratio"] < r["rrc_ratio"]
+             for rows, *_ in usable.values() for r in rows)
+    total = sum(len(rows) for rows, *_ in usable.values())
+    return rc, total - rc
+
+
+def summarise(sel: dict, fits: list[dict]) -> dict:
+    """{(station, gs): dict(...)}: each entry's own best family with its
+    roll-off and interval, and the same three in the common family."""
+    use = _usable(sel, fits)
+    cfam = COMMON_FAMILY
+    out = {}
+    for (st, gs), (rows, n_sel, floor, fallback) in use.items():
         rc_wins = sum(r["rc_ratio"] < r["rrc_ratio"] for r in rows)
         fam = "rc" if rc_wins * 2 > len(rows) else "rrc"
-        v = [r[f"{fam}_rolloff"] for r in rows]
-        med, lo, hi = bootstrap_ci(v)
+        med, lo, hi = bootstrap_ci([r[f"{fam}_rolloff"] for r in rows])
+        cmed, clo, chi = bootstrap_ci([r[f"{cfam}_rolloff"] for r in rows])
         out[(st, gs)] = dict(family=fam, rolloff=med, ci_lo=lo, ci_hi=hi,
                              n=len(rows), snr_floor=floor, fallback=fallback,
-                             rc_wins=rc_wins / len(rows),
-                             n_selected=len(paths))
+                             rc_wins=rc_wins / len(rows), n_selected=n_sel,
+                             common_family=COMMON_LABEL, common_rolloff=cmed,
+                             common_ci_lo=clo, common_ci_hi=chi)
     return out
 
 
 def vtable(summ: dict, min_n: int = 1) -> dict:
+    """Verdict table on the common family, so like is compared with like."""
     t: dict = {}
     for (st, gs), e in summ.items():
         if e["n"] >= min_n:
-            t.setdefault(st, {})[gs] = (e["rolloff"], e["ci_lo"], e["ci_hi"], e["n"])
+            t.setdefault(st, {})[gs] = (e["common_rolloff"], e["common_ci_lo"],
+                                        e["common_ci_hi"], e["n"])
     return t
 
 
 def write_outputs(out: Path, summ: dict, stations_listing: dict,
-                  wall_s: float | None, notes: list[str]) -> str:
+                  wall_s: float | None, notes: list[str],
+                  failures: dict | None = None, wins: tuple | None = None) -> str:
     lines = []
     for (st, gs), e in sorted(summ.items()):
         lines += [f"[{st}.{gs}]", f'family = "{e["family"]}"',
                   f'rolloff = {e["rolloff"]:.4f}', f'n = {e["n"]}',
                   f'ci_lo = {e["ci_lo"]:.4f}', f'ci_hi = {e["ci_hi"]:.4f}',
-                  f'snr_floor = {e["snr_floor"]:.2f}', ""]
+                  f'snr_floor = {e["snr_floor"]:.2f}',
+                  f'common_family = "{e["common_family"]}"',
+                  f'common_rolloff = {e["common_rolloff"]:.4f}',
+                  f'common_ci_lo = {e["common_ci_lo"]:.4f}',
+                  f'common_ci_hi = {e["common_ci_hi"]:.4f}', ""]
     (out / "pulse.toml").write_text("\n".join(lines))
     v = verdict(vtable(summ))
     v10 = verdict(vtable(summ, 10))
-    L = ["# Pulse check", "", f"Verdict: {v}", "",
-         f"Same rule with ground stations of fewer than 10 windows left out: {v10}.",
-         "", "## Stations", ""]
+    cfam = COMMON_LABEL
+    L = ["# Pulse check", "", f"Verdict: {v}", ""]
+    L.append(f"The verdict compares roll-offs in one family, {cfam}: "
+             "root-raised-cosine with roll-off 0.31, the pulse ITU-R M.1458 "
+             "section 5 defines (a cosine transition band, the square root of "
+             "a raised cosine). The standard fixes the family; the data did "
+             "not vote for it. Each entry's roll-off and interval below come "
+             "from the same windows, refitted in rrc.")
+    if wins:
+        L.append(f"For information, rc gave the lower residual on {wins[0]} "
+                 f"and rrc on {wins[1]} of {sum(wins)} fitted windows.")
+    L.append("Likely reading, not proven: the rc entries near 0.5 mimic an rrc "
+             "pulse of roll-off 0.31 over the window.")
+    L += ["", f"Same rule with ground stations of fewer than 10 windows left out: {v10}.",
+          "", "## Stations", ""]
     for st, (n_win, days) in stations_listing.items():
         L.append(f"- {st}: {n_win} windows in its first {len(days)} UTC days "
                  f"({', '.join(days) or 'none'})")
     L += ["", "A station with no qualifying window for a ground station has no "
           "entry below.", "",
           "## Roll-off per station and ground station", "",
+          "The first group of columns holds each entry's own best family; "
+          "Task 10 replays with it. The common columns feed the verdict.", "",
           "| station | gs | family | rolloff | ci_lo | ci_hi | n | snr floor dB "
-          "| fallback | rc wins |", "|---|---|---|---|---|---|---|---|---|---|"]
+          "| fallback | rc wins | " f"{cfam} rolloff | {cfam} ci_lo | {cfam} ci_hi "
+          f"| minus {NOMINAL_ROLLOFF} | {NOMINAL_ROLLOFF} inside |",
+          "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for (st, gs), e in sorted(summ.items()):
         L.append(f"| {st} | {gs} | {e['family']} | {e['rolloff']:.3f} | "
                  f"{e['ci_lo']:.3f} | {e['ci_hi']:.3f} | {e['n']} | "
                  f"{e['snr_floor']:.1f} | {'yes' if e['fallback'] else 'no'} | "
-                 f"{e['rc_wins']:.2f} |")
-    L += ["", "The roll-off column is the median over the windows of the "
-          "family's own best roll-off.  Families differ in meaning: an rrc "
-          "roll-off and an rc roll-off compare only loosely.", ""]
+                 f"{e['rc_wins']:.2f} | {e['common_rolloff']:.3f} | "
+                 f"{e['common_ci_lo']:.3f} | {e['common_ci_hi']:.3f} | "
+                 f"{e['common_rolloff'] - NOMINAL_ROLLOFF:+.3f} | "
+                 f"{'yes' if e['common_ci_lo'] <= NOMINAL_ROLLOFF <= e['common_ci_hi'] else 'no'} |")
+    if failures is not None:
+        L += ["", "## Failures", ""]
+        for kind, label in (("scan", "windows timed"), ("fit", "windows fitted")):
+            n, tally = failures[kind]
+            tot = sum(c for c, _ in tally.values())
+            L.append(f"- {kind}: {tot} of {n} {label} failed.")
+            for typ, (c, first) in sorted(tally.items()):
+                L.append(f"  - {typ}: {c}; first message: {first}")
     if wall_s is not None:
-        L.append(f"Wall time of this invocation: {wall_s / 60:.1f} min.")
+        L += ["", f"Wall time of this invocation: {wall_s / 60:.1f} min."]
     L += notes
     (out / "pulse.md").write_text("\n".join(L) + "\n")
     return v
@@ -414,10 +508,19 @@ def run(data: Path, stations: list[str], out: Path, workers: int,
         sel = select(scan)
 
     fits = read_fits(fit_p)
+    in_scope = {p for _, _, p in wins}
+    scan = [r for r in read_scan(scan_p) if r["path"] in in_scope]
+    fits = [r for r in fits if r["path"] in in_scope]
     summ = summarise(sel, fits)
+    failures = count_failures(scan, fits)
+    for kind, (_, tally) in failures.items():
+        for typ, (c, first) in sorted(tally.items()):
+            print(f"{kind} failure {typ}: {c}; first: {first}", flush=True)
+    wins = window_wins(_usable(sel, fits)) if summ else None
     notes = ["", "The run stopped early (disk or clock); the table covers the "
              "windows fitted so far."] if stopped else []
-    v = write_outputs(out, summ, listing, time.time() - t_start, notes)
+    v = write_outputs(out, summ, listing, time.time() - t_start, notes,
+                      failures, wins)
     print(f"verdict: {v}", flush=True)
     return stopped
 

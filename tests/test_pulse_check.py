@@ -81,3 +81,51 @@ def test_reads_without_writing(tmp_path):
     assert rc == 0
     assert listing() == before
     assert (out / "pulse.md").exists() and (out / "pulse.toml").exists()
+
+
+def _fit_rows(st, gs, n, rc_wins, rc_roll, rrc_roll, seed):
+    rng = np.random.default_rng(seed)
+    rows = []
+    for i in range(n):
+        rc_better = i < rc_wins
+        rows.append(dict(station=st, gs=gs, path=f"/{st}/{gs}/{i}",
+                         rc_rolloff=float(rng.normal(rc_roll, 0.02)),
+                         rrc_rolloff=float(rng.normal(rrc_roll, 0.02)),
+                         rc_ratio=1.0 if rc_better else 2.0,
+                         rrc_ratio=2.0 if rc_better else 1.0))
+    return rows
+
+
+def test_verdict_uses_common_family():
+    # Each entry's own family differs from its peers' (rc 0.50, rrc 0.30), so
+    # the entries' own intervals give "inconclusive".  The common family,
+    # rrc fixed by the standard, gives every entry about 0.30.
+    spec = [("s1", 1, 21, 21), ("s1", 2, 10, 0), ("s2", 1, 10, 0), ("s2", 2, 21, 21)]
+    fits, sel = [], {}
+    for k, (st, gs, n, rcw) in enumerate(spec):
+        rows = _fit_rows(st, gs, n, rcw, 0.50, 0.30, k)
+        fits += rows
+        sel[(st, gs)] = ([r["path"] for r in rows], 30.0, False)
+    summ = pc.summarise(sel, fits)
+    assert {e["common_family"] for e in summ.values()} == {"rrc_standard"}
+    assert all(abs(e["common_rolloff"] - 0.30) < 0.02 for e in summ.values())
+    own = {st: {} for st in ("s1", "s2")}
+    for (st, gs), e in summ.items():
+        own[st][gs] = (e["rolloff"], e["ci_lo"], e["ci_hi"], e["n"])
+    assert pc.verdict(own) == "inconclusive"
+    assert pc.verdict(pc.vtable(summ)) == "receive chain"
+
+
+def test_raising_worker_is_counted(tmp_path):
+    tree = tmp_path / "data"
+    d = tree / "st" / "squitters" / "RX-status.local" / "20261110"
+    d.mkdir(parents=True)
+    np.savez(d / "3-11184-1.npz", x=np.zeros(10, dtype=np.complex64))   # no meta
+    row = pc.scan_one(("st", "20261110", str(d / "3-11184-1.npz")))
+    assert row["error"].startswith("KeyError")
+    out = tmp_path / "out"
+    assert pc.main(["run", "--data", str(tree), "--stations", "st",
+                    "--out", str(out), "--workers", "1"]) == 0
+    md = (out / "pulse.md").read_text()
+    assert "scan: 1 of 1 windows timed failed." in md
+    assert "KeyError: 1; first message:" in md
