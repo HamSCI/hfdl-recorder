@@ -88,13 +88,21 @@ def load_pulses(path) -> dict:
 
 def pulse_for(table: dict, station: str, gs_id):
     """(Pulse, source): the (station, ground station) entry's own family and
-    roll-off, else the standard's pulse."""
+    roll-off, else the standard's pulse when no entry exists.  An entry that
+    exists but cannot be read raises ValueError: no silent default."""
     from hfdl_recorder.timing.known_symbols import Pulse
     e = table.get(station, {}).get(str(gs_id))
-    if (isinstance(e, dict) and e.get("family") in FAMILIES
-            and isinstance(e.get("rolloff"), (int, float))):
-        return Pulse(e["family"], float(e["rolloff"])), "table"
-    return Pulse(DEFAULT_FAMILY, DEFAULT_ROLLOFF), "default"
+    if e is None:
+        return Pulse(DEFAULT_FAMILY, DEFAULT_ROLLOFF), "default"
+    where = f"pulse entry [{station}.{gs_id}]"
+    if not isinstance(e, dict):
+        raise ValueError(f"{where} is not a table")
+    if e.get("family") not in FAMILIES:
+        raise ValueError(f"{where}: unknown family {e.get('family')!r}")
+    r = e.get("rolloff")
+    if isinstance(r, bool) or not isinstance(r, (int, float)) or not math.isfinite(r):
+        raise ValueError(f"{where}: roll-off {r!r} is not a number")
+    return Pulse(e["family"], float(r)), "table"
 
 
 # ---- one window ---------------------------------------------------------
@@ -232,6 +240,20 @@ def _consumed(path: Path) -> set[str]:
     return {window_key(Path(s)) for s in lines if s.strip()}
 
 
+def _truncate_to_newline(path: Path) -> None:
+    """Drop a torn last line left by a killed run, so the next append starts
+    on a fresh line.  Its window has no manifest line yet, so it is re-timed."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return
+    if data and not data.endswith(b"\n"):
+        with open(path, "r+b") as f:
+            f.truncate(data.rfind(b"\n") + 1)
+            f.flush()
+            os.fsync(f.fileno())
+
+
 def _dump(f, rows: list[dict]) -> None:
     for r in rows:
         f.write(json.dumps(r, sort_keys=True) + "\n")
@@ -243,8 +265,12 @@ def run(data: Path, station: str, out: Path, pulse_path: Path, workers: int = 4,
         split_every: int = 10, limit: int | None = None) -> int:
     data, out = Path(data), Path(out)
     check_space(out, True)
+    for gs in load_pulses(pulse_path).get(station, {}):
+        pulse_for(load_pulses(pulse_path), station, gs)    # raises on a bad entry
     rows_dir = out / "rows"
     rows_dir.mkdir(parents=True, exist_ok=True)
+    for arm in ("v2", "fit"):
+        _truncate_to_newline(rows_dir / f"{station}.{arm}.jsonl")
     manifest = out / f"consumed-{station}.txt"
     windows = list_windows(data, station)
     done = _consumed(manifest)
@@ -313,20 +339,23 @@ def _dump_lines(f, lines: list[str]) -> None:
 
 # ---- build --------------------------------------------------------------
 
-def _read_rows(path: Path) -> dict[str, dict]:
-    """Rows by window key, the last one written winning."""
+def _read_rows(path: Path) -> tuple[dict[str, dict], int]:
+    """(rows by window key, the last one written winning; unparsable lines)."""
     out: dict[str, dict] = {}
+    bad = 0
     try:
         text = path.read_text()
     except OSError:
-        return out
+        return out, bad
     for line in text.splitlines():
+        if not line.strip():
+            continue
         try:
             r = json.loads(line)
             out[r["window_key"]] = r
-        except (ValueError, KeyError):
-            continue                 # a torn last line from a killed run
-    return out
+        except (ValueError, KeyError, TypeError):
+            bad += 1
+    return out, bad
 
 
 def _tag_unpaired(row: dict) -> dict:
@@ -341,9 +370,12 @@ def build(out: Path, data: Path) -> int:
     stations = sorted(p.name[:-len(".v2.jsonl")]
                       for p in (out / "rows").glob("*.v2.jsonl"))
     for st in stations:
-        v2 = _read_rows(out / "rows" / f"{st}.v2.jsonl")
-        fit = _read_rows(out / "rows" / f"{st}.fit.jsonl")
+        v2, bad2 = _read_rows(out / "rows" / f"{st}.v2.jsonl")
+        fit, badf = _read_rows(out / "rows" / f"{st}.fit.jsonl")
         keys = sorted(set(v2) & set(fit))
+        one_arm = len(set(v2) ^ set(fit))
+        print(f"{st}: skipped {bad2} unparsable v2 lines, {badf} fit lines; "
+              f"{one_arm} keys in only one arm", flush=True)
         arms = {"v2": [], "fit": [], "fit-all": []}
         for k in keys:
             a, b = v2[k], fit[k]

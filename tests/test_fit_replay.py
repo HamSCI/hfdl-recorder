@@ -2,6 +2,7 @@
 
 import csv
 import json
+import math
 import shutil
 import sys
 import types
@@ -128,7 +129,52 @@ def test_split_columns(tree):
     regs = batch.Registrations(tree.data / "b4" / "t3_shadow")
     pulse, _ = fr.pulse_for(fr.load_pulses(tree.pulse), "b4", 7)
     _, fit = fr.replay_one(tree.clean, regs, pulse, True)
-    assert fit["split_delta_s"] is not None and fit["split_sigma_s"] > 0
+    x, meta = batch.load_window(tree.clean)
+    t0, nom = float(meta["t0_utc"]), float(meta["nominal_utc"])
+    from hfdl_recorder.timing import analyzer as an
+    from hfdl_recorder.timing import multipath as mp
+    seed = an.time_squitter(x, FS, t0, nom, refuse_ambiguous=False)
+    r = mp.fit_paths(x, FS, t0, nom, seed, pulse=pulse)
+    pre = mp.refit_paths(x, FS, t0, nom, r, segments="preamble")
+    prb = mp.refit_paths(x, FS, t0, nom, r, segments="probes")
+    a, b = pre.paths[pre.ref], prb.paths[prb.ref]
+    assert fit["split_delta_s"] == pytest.approx(a.delay_s - b.delay_s, abs=1e-12)
+    assert fit["split_sigma_s"] == pytest.approx(math.hypot(a.sigma_s, b.sigma_s))
+
+
+def test_split_every_one_splits_all_ok_windows(tree):
+    _run(tree, "--split-every", "1")
+    fits = {r["window_key"]: r for r in _rows(tree, "fit")}
+    ok = [r for r in fits.values() if r["found"]]
+    assert len(ok) >= 2
+    assert all(r["split_sigma_s"] is not None for r in ok)
+    assert all("split_delta_s" in r for r in fits.values() if r["fit_reason"] != "ambiguous_far")
+
+
+def test_unreadable_entry_raises_missing_entry_defaults(tree):
+    for body in ('family = "sinc"\nrolloff = 0.3\n', 'family = "rc"\nrolloff = "wide"\n'):
+        tree.pulse.write_text("[b4.7]\n" + body)
+        with pytest.raises(ValueError):
+            _run(tree)
+        assert not (tree.out / "rows").exists() or not any((tree.out / "rows").iterdir())
+    p, src = fr.pulse_for({"b4": {}}, "b4", 7)
+    assert src == "default"
+
+
+def test_torn_line_is_retimed(tree):
+    _run(tree, "--limit", "2")
+    for arm in ("v2", "fit"):
+        p = tree.out / "rows" / f"b4.{arm}.jsonl"
+        p.write_text(p.read_text() + '{"window_key": "radiod0/2026')   # killed mid-write
+    _run(tree)
+    _build(tree)
+    for arm in ("v2", "fit", "fit-all"):
+        rows = _csv(tree, arm)
+        assert len(rows) == 3 and len({r["window_key"] for r in rows}) == 3
+    assert len((tree.out / "consumed-b4.txt").read_text().splitlines()) == 3
+    for arm in ("v2", "fit"):
+        for line in (tree.out / "rows" / f"b4.{arm}.jsonl").read_text().splitlines():
+            json.loads(line)                  # no glued or torn line remains
 
 
 def _tree_listing(root):
@@ -157,13 +203,16 @@ def test_resume_no_duplicates(tree):
     v2 = tree.out / "rows" / "b4.v2.jsonl"
     fit = tree.out / "rows" / "b4.fit.jsonl"
     for p in (v2, fit):
-        p.write_text(p.read_text() + p.read_text().splitlines()[0] + "\n")
+        first = json.loads(p.read_text().splitlines()[0])
+        first["delay_s"] = 0.5            # stale row; the re-timed one comes later
+        p.write_text(p.read_text() + json.dumps(first) + "\n")
     manifest.write_text("\n".join(lines[1:]) + "\n")
     _run(tree)
     _build(tree)
     for arm in ("v2", "fit", "fit-all"):
         rows = _csv(tree, arm)
         assert len(rows) == 3 and len({r["window_key"] for r in rows}) == 3
+        assert all(float(r["delay_s"] or 0) != 0.5 for r in rows)
     assert len(manifest.read_text().splitlines()) == 3
 
 
