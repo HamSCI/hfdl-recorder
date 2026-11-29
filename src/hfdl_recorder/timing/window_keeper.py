@@ -40,6 +40,7 @@ import queue
 import shutil
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -79,6 +80,10 @@ PRUNE_EVERY_S = 3600.0
 REANCHOR_S = 600.0            # take a fresh least-late anchor this often
 DISK_RESUME_GB = 1.0          # resume saving at min_free_gb + this (hysteresis)
 GAP_HISTORY = 64              # blocks with zero-fill remembered for the meta
+# The ring guard holds the largest of this many recent blocks, not the
+# largest ever: one long zero-fill (B2 2026-11-28: 19 s) once made every
+# later window "too late" until a restart.
+RECENT_BLOCKS = 64
 WRITER_NICE = 10              # added to the process's niceness, writer thread only
 
 # GPS epoch minus Unix epoch, and GPS minus UTC.  Only the 5 s run check
@@ -188,6 +193,9 @@ class WindowKeeper:
 
         self._ring_len = self._n_in_ext + int(RING_SLACK_S * self._fs)
         self._ring = np.zeros(self._ring_len, dtype=np.complex64)
+        # The largest recent block: how far feed() may write past head while
+        # the writer reads.  Replaced whole, so the writer reads it unlocked.
+        self._recent_blocks: deque = deque(maxlen=RECENT_BLOCKS)
         self._max_block = 0
 
         # feed() state.  Only the MultiStream thread writes these.
@@ -398,8 +406,9 @@ class WindowKeeper:
 
         # Ring write.  head_abs moves only after the data lands, so a reader
         # that checks head after copying knows whether it was overwritten.
-        if n > self._max_block:
-            self._max_block = n
+        # Set before the write, so a reader mid-copy already allows for it.
+        self._recent_blocks.append(n)
+        self._max_block = max(self._recent_blocks)
         src = x if n <= self._ring_len else x[-self._ring_len:]
         start = (self._head_abs + n - len(src)) % self._ring_len
         first = min(len(src), self._ring_len - start)

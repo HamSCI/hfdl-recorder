@@ -627,6 +627,28 @@ def test_too_late_windows_counted(tmp_path):
     assert _windows(tmp_path) == []
 
 
+def test_saving_resumes_after_one_huge_block(tmp_path):
+    """B2, 2026-11-28: a 19 s resequencer fill came as one block.  The keeper
+    kept that size as its guard for good, so every later window read as too
+    late and nothing was saved for 15 h, until a restart."""
+    s = Stream(FRAME0 + 1.0, rtp0=5)
+    k = _keeper(tmp_path, s)
+    huge = 20 * FS                                   # 20 s, past the 7.6 s ring
+    try:
+        k.note_squitter(spdu(4, "Riverhead, New York", 13312, 5))
+        s.run(k, 2.0)
+        k.feed(np.zeros(huge, dtype=np.complex64), s.rtp, gap_samples=huge)
+        s.rtp = (s.rtp + huge) & 0xFFFFFFFF
+        s.utc += huge / s.true_fs                    # now FRAME0 + 23 s
+        k.note_squitter(spdu(4, "Riverhead, New York", 13312, 5))
+        s.run(k, 25.0)                               # past the next frame's slot 5
+        _settle(k)
+    finally:
+        k.stop()
+    noms = sorted(round(m["nominal_utc"] - FRAME0, 1) for _, _, m in _windows(tmp_path))
+    assert round(32 + 5 * SLOT_S, 1) in noms, (noms, sorted(k.stats().items()))
+
+
 def test_gap_samples_recorded(tmp_path):
     s = Stream(FRAME0 + 1.0, rtp0=5)
     k = _keeper(tmp_path, s)
