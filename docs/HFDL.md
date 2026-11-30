@@ -312,6 +312,26 @@ station build, with no further integration work:
   amateur-band recorder in parallel and matching propagation
   events across the two services.
 
+## Propagation probe rows
+
+With `[propagation_probe] enabled = true` (the default), the recorder turns each
+decoded frame into three kinds of row for wd30's sigmondb, and nothing else.
+
+- `hfdl_frame`: one row per frame (squitter, ground-to-air or air-to-ground)
+  with band, frequency, ground-station id, signal and noise levels, bit rate,
+  the aircraft's ICAO address as sent, and the aircraft position when the frame
+  carries a usable one.
+- `hfdl_heard`: for each Frequency data report that names its aircraft, one row
+  per listed frequency, flagged heard or only listening.
+- `hfdl_listen`: one row per band per ten-minute span, with the seconds the
+  recorder listened and the frame, squitter and aircraft-frame counts.  A span
+  with no traffic still writes its row, which proves the receiver listened.
+
+What never goes: ACARS text, flight numbers, registrations, and the station's
+own coordinates.  A frame the decoder flags as errored writes no row.  Rows
+reach wd30 only through an hs-uploader that offers the `sigmondb-hfdl-probe`
+feature; until then they wait in the sink.
+
 ## 6. References
 
 - **ARINC 635** — HF Data Link Protocols.  The authoritative

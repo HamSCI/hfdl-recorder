@@ -137,12 +137,99 @@ remote_path = "upload"
 base = 2.0
 cap_sec = 900.0
 
+[[hs_uploader.pipeline]]
+name = "hfdl-sigmondb-frame"
+requires_features = ["sigmondb-tar", "sigmondb-hfdl-probe"]
+batch_limit = 5000
+[hs_uploader.pipeline.source]
+type = "sqlite"
+database = "sigmondb"
+table = "hfdl_frame"
+accepted_schema_versions = [1]
+producer = "hfdl-recorder"          # no start_at: the rows are new; ship from the first
+[hs_uploader.pipeline.transport]
+type = "wsprdaemon_tar"
+name = "wsprdaemon-tar-sftp:sigmondb-hfdl_frame"
+servers = ["gw1.wsprdaemon.org", "gw2.wsprdaemon.org"]
+version = "4.0"
+receiver = "{call_pathsafe}"
+compression = "bz2"
+tar_root = "wsprdaemon"
+primary_table_name = "sigmondb.hfdl_frame"
+tar_tag = "chirp-hfdl-frame"
+[hs_uploader.pipeline.transport.ftp_fallback]
+servers = ["gw2.wsprdaemon.org"]
+ftp_user = "noisegraphs"
+remote_path = "upload"
+[hs_uploader.pipeline.retry]
+base = 2.0
+cap_sec = 900.0
+
+[[hs_uploader.pipeline]]
+name = "hfdl-sigmondb-heard"
+requires_features = ["sigmondb-tar", "sigmondb-hfdl-probe"]
+batch_limit = 5000
+[hs_uploader.pipeline.source]
+type = "sqlite"
+database = "sigmondb"
+table = "hfdl_heard"
+accepted_schema_versions = [1]
+producer = "hfdl-recorder"          # no start_at: the rows are new; ship from the first
+[hs_uploader.pipeline.transport]
+type = "wsprdaemon_tar"
+name = "wsprdaemon-tar-sftp:sigmondb-hfdl_heard"
+servers = ["gw1.wsprdaemon.org", "gw2.wsprdaemon.org"]
+version = "4.0"
+receiver = "{call_pathsafe}"
+compression = "bz2"
+tar_root = "wsprdaemon"
+primary_table_name = "sigmondb.hfdl_heard"
+tar_tag = "chirp-hfdl-heard"
+[hs_uploader.pipeline.transport.ftp_fallback]
+servers = ["gw2.wsprdaemon.org"]
+ftp_user = "noisegraphs"
+remote_path = "upload"
+[hs_uploader.pipeline.retry]
+base = 2.0
+cap_sec = 900.0
+
+[[hs_uploader.pipeline]]
+name = "hfdl-sigmondb-listen"
+requires_features = ["sigmondb-tar", "sigmondb-hfdl-probe"]
+batch_limit = 5000
+[hs_uploader.pipeline.source]
+type = "sqlite"
+database = "sigmondb"
+table = "hfdl_listen"
+accepted_schema_versions = [1]
+producer = "hfdl-recorder"          # no start_at: the rows are new; ship from the first
+[hs_uploader.pipeline.transport]
+type = "wsprdaemon_tar"
+name = "wsprdaemon-tar-sftp:sigmondb-hfdl_listen"
+servers = ["gw1.wsprdaemon.org", "gw2.wsprdaemon.org"]
+version = "4.0"
+receiver = "{call_pathsafe}"
+compression = "bz2"
+tar_root = "wsprdaemon"
+primary_table_name = "sigmondb.hfdl_listen"
+tar_tag = "chirp-hfdl-listen"
+[hs_uploader.pipeline.transport.ftp_fallback]
+servers = ["gw2.wsprdaemon.org"]
+ftp_user = "noisegraphs"
+remote_path = "upload"
+[hs_uploader.pipeline.retry]
+base = 2.0
+cap_sec = 900.0
+
 # CONTRACT v0.6 §17 — decoded messages are not stored in the sink
 # (Michael, 2026-11-13).  dumphfdl still writes its per-band JSON spool
 # at `/var/lib/hfdl-recorder/<radiod_id>/<band>.json` and feeds
 # airframes.io only when the operator opts in.  An in-process tailer
 # thread reads that file and passes SPDU frames to the squitter
-# keepers; squitter timing rows still go to sigmondb.
+# keepers; squitter timing rows still go to sigmondb.  The same tailer
+# also hands every line to the propagation probe, whose frame, heard and
+# listen rows reach sigmondb through the three hfdl-sigmondb-* pipelines
+# above (message content never leaves the station).
 
 [deps]
 [[deps.binary]]

@@ -182,6 +182,9 @@ DEFAULTS: dict[str, Any] = {
         "retention_days": 5,
         "min_free_gb": 5,
     },
+    # Propagation probe: hfdl_frame, hfdl_heard and hfdl_listen rows for
+    # wd30's sigmondb.  No message content leaves the station.
+    "propagation_probe": {"enabled": True},
 }
 
 # Encoding integer matches ka9q-python's Encoding enum (s16be = 2). The
@@ -218,6 +221,13 @@ def load_config(path: Path | None = None) -> dict:
         raw["timing_squitters"].setdefault(
             key, list(val) if isinstance(val, list) else val)
     _check_timing_squitters(raw["timing_squitters"])
+
+    raw.setdefault("propagation_probe", {})
+    for key, val in DEFAULTS["propagation_probe"].items():
+        raw["propagation_probe"].setdefault(key, val)
+    if not isinstance(raw["propagation_probe"]["enabled"], bool):
+        raise ValueError("propagation_probe.enabled must be true or false; got "
+                         f"{raw['propagation_probe']['enabled']!r}")
 
     lifetime = raw["processing"]["radiod_lifetime_frames"]
     if not isinstance(lifetime, int) or lifetime < 0:

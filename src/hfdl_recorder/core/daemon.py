@@ -22,6 +22,7 @@ from hfdl_recorder.config import (
 )
 from hfdl_recorder.core.band_pipeline import BandPipeline
 from hfdl_recorder.core.ch_tailer import ChTailer
+from hfdl_recorder.probe.emitter import ProbeEmitter
 from hfdl_recorder.core.spool_rotation import DEFAULT_KEEP_DAYS, SpoolRotator
 from hfdl_recorder.core.radiod import (
     HFDL_ENCODING,
@@ -59,6 +60,9 @@ class HfdlRecorder:
         # CURRENT SSRC, which MultiStream may re-key on a restore.
         self._lifetime_entries: list[tuple[object, BandPipeline]] = []
         self._ch_tailers: list[ChTailer] = []
+        self._probe: Optional[ProbeEmitter] = None
+        self._probe_stop = threading.Event()
+        self._probe_thread: Optional[threading.Thread] = None
         self._control = None
         self._running = False
 
@@ -352,12 +356,24 @@ class HfdlRecorder:
         is non-fatal: dumphfdl's own outputs (local JSON, optional
         airframes.io TCP) are unaffected.
         """
-        if not self._keepers:
+        probe_on = bool(
+            (self._config.get("propagation_probe") or {}).get("enabled", False))
+        if not self._keepers and not probe_on:
             logger.info(
-                "ch_tailer: no squitter keepers, so no tailers; decoded "
-                "messages are not staged in the sink (Michael 2026-11-13); "
-                "squitter timing is unaffected")
+                "ch_tailer: no squitter keepers and no propagation probe, so "
+                "no tailers; decoded messages are not staged in the sink "
+                "(Michael 2026-11-13); squitter timing is unaffected")
             return
+        if probe_on and self._pipelines:
+            try:
+                self._probe = ProbeEmitter(self._reporter_id or "")
+                self._probe_thread = threading.Thread(
+                    target=self._probe_flush_loop, daemon=True, name="probe-flush")
+                self._probe_thread.start()
+            except Exception:
+                logger.exception("propagation probe failed to start; "
+                                 "squitter timing unaffected")
+                self._probe = None
         logger.info(
             "ch_tailer: decoded messages are not staged in the sink "
             "(Michael 2026-11-13); squitter timing is unaffected")
@@ -393,7 +409,9 @@ class HfdlRecorder:
                     host_call=host_call,
                     host_grid=host_grid,
                     processing_version=proc_version,
-                    on_squitter=self._note_squitter,
+                    on_squitter=self._note_squitter if self._keepers else None,
+                    on_line=self._probe.on_line if self._probe else None,
+                    on_tick=self._probe.tick if self._probe else None,
                     stage_spots=False,
                 )
                 tailer.start()
@@ -403,6 +421,16 @@ class HfdlRecorder:
                     "ch_tailer band=%s startup failed; dumphfdl outputs unaffected",
                     band_name,
                 )
+
+    PROBE_FLUSH_SEC = 30.0   # the tailers' own flush cadence
+
+    def _probe_flush_loop(self) -> None:
+        # Same cadence as the tailers' own flush.
+        while not self._probe_stop.wait(self.PROBE_FLUSH_SEC):
+            try:
+                self._probe.flush()
+            except Exception:
+                logger.exception("propagation probe flush failed")
 
     # -- spool rotation --
 
@@ -545,6 +573,12 @@ class HfdlRecorder:
                 tailer.stop()
             except Exception:
                 logger.exception("Error stopping ch_tailer")
+        self._probe_stop.set()
+        if self._probe is not None:
+            try:
+                self._probe.close()
+            except Exception:
+                logger.exception("Error closing propagation probe")
         for multi in self._multi_streams:
             try:
                 multi.stop()

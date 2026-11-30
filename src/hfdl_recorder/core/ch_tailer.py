@@ -278,6 +278,8 @@ class ChTailer:
         station_id: Optional[str] = None,
         on_squitter: Optional[Callable[[dict], None]] = None,
         stage_spots: bool = True,
+        on_line: Optional[Callable[[str, str], None]] = None,
+        on_tick: Optional[Callable[[str, float], None]] = None,
     ) -> None:
         self._json_path = Path(json_path)
         self._band_name = band_name
@@ -302,6 +304,10 @@ class ChTailer:
         # Optional: called with each parsed frame that carries an SPDU
         # (the squitter window keeper learns ground stations from these).
         self._on_squitter = on_squitter
+        # Optional probe hooks: on_line(band, line) for every complete line,
+        # on_tick(band, now) once per poll, even when the file did not grow.
+        self._on_line = on_line
+        self._on_tick = on_tick
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._last_pos = 0
@@ -314,16 +320,16 @@ class ChTailer:
             try:
                 self._writer = self._writer_factory(self._batch_rows)
             except Exception as e:
-                if self._on_squitter is None:
+                if self._on_squitter is None and self._on_line is None:
                     logger.warning("ch_tailer disabled (band=%s): %s",
                                    self._band_name, e)
                     return
                 logger.warning("ch_tailer band=%s: no spot rows (%s); still "
                                "reading squitters", self._band_name, e)
                 self._writer = None
-        elif self._on_squitter is None:
+        elif self._on_squitter is None and self._on_line is None:
             logger.warning("ch_tailer disabled (band=%s): nothing to do "
-                           "(no spot staging, no squitter consumer)",
+                           "(no spot staging, no squitter or line consumer)",
                            self._band_name)
             return
         if self._writer is not None and self._writer.is_noop:
@@ -371,8 +377,15 @@ class ChTailer:
                              self._band_name)
 
     def _poll_once(self) -> None:
-        if self._writer is None and self._on_squitter is None:
+        if (self._writer is None and self._on_squitter is None
+                and self._on_line is None):
             return
+        if self._on_tick is not None:
+            try:
+                self._on_tick(self._band_name, time.time())
+            except Exception:  # noqa: BLE001 - reading must go on
+                logger.debug("ch_tailer band=%s: on_tick failed",
+                             self._band_name, exc_info=True)
         try:
             stat = self._json_path.stat()
         except FileNotFoundError:
@@ -413,6 +426,12 @@ class ChTailer:
         self._partial = lines[-1]              # partial trailing fragment
         rows: list[dict] = []
         for line in lines[:-1]:
+            if self._on_line is not None:
+                try:
+                    self._on_line(self._band_name, line)
+                except Exception:  # noqa: BLE001 - rows must keep flowing
+                    logger.debug("ch_tailer band=%s: on_line failed",
+                                 self._band_name, exc_info=True)
             if self._on_squitter is not None and '"spdu"' in line:
                 self._squitter(line)
             row = parse_hfdl_frame(line, band_name=self._band_name)
