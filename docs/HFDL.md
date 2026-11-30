@@ -314,11 +314,15 @@ station build, with no further integration work:
 
 ## Propagation probe rows
 
-With `[propagation_probe] enabled = true` (the default), the recorder turns each
-decoded frame into three kinds of row for wd30's sigmondb, and nothing else.
+The probe is off by default until the sigmond release that trims the sink
+tables (the rows would otherwise pile up unshipped).  To turn it on, put
+`[propagation_probe]` with `enabled = true` in the recorder's config and restart
+the recorder.  With it on, the recorder turns each decoded frame into three
+kinds of row for wd30's sigmondb, and nothing else.
 
 - `hfdl_frame`: one row per frame (squitter, ground-to-air or air-to-ground)
-  with band, frequency, ground-station id, signal and noise levels, bit rate,
+  (an `lpdu_seq` number keeps apart the several messages of one burst) with
+  band, frequency, ground-station id, signal and noise levels, bit rate,
   the aircraft's ICAO address as sent, and the aircraft position when the frame
   carries a usable one.
 - `hfdl_heard`: for each Frequency data report that names its aircraft, one row

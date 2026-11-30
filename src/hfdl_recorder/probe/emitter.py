@@ -50,6 +50,7 @@ class ProbeEmitter:
         self._lock = threading.Lock()
         self._writers: dict = {}
         self._spans: dict[str, _Span] = {}
+        self._seq: dict[str, tuple] = {}      # band -> ((sec, usec), last lpdu_seq)
         self.counts = {"frames": 0, "squitters": 0, "aircraft_frames": 0, "bad_lines": 0,
                        "frame_rows": 0, "heard_rows": 0, "listen_rows": 0}
 
@@ -106,6 +107,8 @@ class ProbeEmitter:
         src = lpdu.get("src") if isinstance(lpdu, dict) else None
         is_ac = isinstance(src, dict) and src.get("type") == "Aircraft"
         frame = frame_row(obj, band=band, reporter_id=self._reporter_id)
+        t = h.get("t")
+        t_key = (t.get("sec"), t.get("usec")) if isinstance(t, dict) else None
         heard = heard_rows(obj, reporter_id=self._reporter_id)
         with self._lock:
             # Lines count in the band's current span; the tailer's tick closes spans.
@@ -117,6 +120,12 @@ class ProbeEmitter:
             self.counts["squitters"] += is_sq
             self.counts["aircraft_frames"] += is_ac
             if frame is not None:
+                # One burst can carry several messages, all with the same t.  The sequence
+                # number keeps their rows apart under the table's ORDER BY key.
+                prev = self._seq.get(band)
+                seq = min(prev[1] + 1, 255) if prev and prev[0] == t_key else 0
+                self._seq[band] = (t_key, seq)
+                frame["lpdu_seq"] = seq
                 self._insert("hfdl_frame", [frame])
                 self.counts["frame_rows"] += 1
             if heard:
@@ -167,7 +176,7 @@ class ProbeEmitter:
         if span.first is None or span.last is None:
             covered = 0.0
         else:
-            covered = min(float(self._span_s), span.last - span.first + POLL_S)
+            covered = max(0.0, min(float(self._span_s), span.last - span.first + POLL_S))
         self._insert("hfdl_listen", [{
             "time": utc_iso(span.k * self._span_s),
             "reporter_id": self._reporter_id,

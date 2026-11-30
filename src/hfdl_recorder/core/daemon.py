@@ -351,8 +351,9 @@ class HfdlRecorder:
 
         Each tailer watches the per-band JSON spool dumphfdl writes and
         hands SPDU frames to the squitter keepers.  It does NOT stage
-        decoded messages into `hfdl.spots` (Michael, 2026-11-13), so a
-        band with no keeper gets no tailer.  Failure to import / start
+        decoded messages into `hfdl.spots` (Michael, 2026-11-13).  Tailers
+        start when squitter keepers exist or the propagation probe is on
+        (`[propagation_probe] enabled`); with neither, none start.  Failure to import / start
         is non-fatal: dumphfdl's own outputs (local JSON, optional
         airframes.io TCP) are unaffected.
         """

@@ -183,8 +183,9 @@ DEFAULTS: dict[str, Any] = {
         "min_free_gb": 5,
     },
     # Propagation probe: hfdl_frame, hfdl_heard and hfdl_listen rows for
-    # wd30's sigmondb.  No message content leaves the station.
-    "propagation_probe": {"enabled": True},
+    # wd30's sigmondb.  No message content leaves the station.  Off by default
+    # until the sigmond release that trims the sink tables.
+    "propagation_probe": {"enabled": False},
 }
 
 # Encoding integer matches ka9q-python's Encoding enum (s16be = 2). The
@@ -223,6 +224,9 @@ def load_config(path: Path | None = None) -> dict:
     _check_timing_squitters(raw["timing_squitters"])
 
     raw.setdefault("propagation_probe", {})
+    if not isinstance(raw["propagation_probe"], dict):
+        raise ValueError("propagation_probe must be a table ([propagation_probe]); got "
+                         f"{raw['propagation_probe']!r}")
     for key, val in DEFAULTS["propagation_probe"].items():
         raw["propagation_probe"].setdefault(key, val)
     if not isinstance(raw["propagation_probe"]["enabled"], bool):

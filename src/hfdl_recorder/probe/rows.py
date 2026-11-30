@@ -13,7 +13,7 @@ DETECTOR_VERSION = "hfdl-probe-1"
 SCHEMA_VERSION = 1
 
 FRAME_COLUMNS = (
-    "time", "reporter_id", "band", "freq_hz", "direction", "gs_id", "ac_icao", "pdu_type", "slot",
+    "time", "reporter_id", "band", "freq_hz", "direction", "gs_id", "ac_icao", "lpdu_seq", "pdu_type", "slot",
     "bit_rate", "sig_level_db", "noise_level_db", "freq_skew_hz", "lat", "lon", "alt_ft",
     "pos_time", "detector_version", "schema_version")
 HEARD_COLUMNS = (
@@ -136,6 +136,7 @@ def frame_row(obj: dict, *, band: str, reporter_id: str) -> Optional[dict]:
             "direction": direction,
             "gs_id": int(gs.get("id", 0)),
             "ac_icao": icao,
+            "lpdu_seq": 0,      # the emitter numbers messages that share a burst
             "pdu_type": pdu_type,
             "slot": str(h.get("slot") or ""),
             "bit_rate": int(h.get("bit_rate") or 0),

@@ -227,7 +227,7 @@ cap_sec = 900.0
 # airframes.io only when the operator opts in.  An in-process tailer
 # thread reads that file and passes SPDU frames to the squitter
 # keepers; squitter timing rows still go to sigmondb.  The same tailer
-# also hands every line to the propagation probe, whose frame, heard and
+# also hands every line to the propagation probe (off by default; see docs/HFDL.md), whose frame, heard and
 # listen rows reach sigmondb through the three hfdl-sigmondb-* pipelines
 # above (message content never leaves the station).
 

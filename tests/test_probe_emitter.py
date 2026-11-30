@@ -53,13 +53,18 @@ def test_writers_named_for_sigmondb():
 
 def test_fixture_lines():
     f = Factory()
-    em = ProbeEmitter("R1", writer_factory=f)
+    em = ProbeEmitter("R1", writer_factory=f, clock=lambda: 1200.5)
     for ln in LINES:
         em.on_line("HFDL13", ln)
     assert len(f.rows["hfdl_frame"]) == 6
     assert all(set(r) == set(FRAME_COLUMNS) for r in f.rows["hfdl_frame"])
-    assert len(f.rows["hfdl_heard"]) >= 1
+    # The Frequency data line lists 42 frequencies; the fixture holds 4 aircraft frames.
+    assert len(f.rows["hfdl_heard"]) == 42
     assert em.counts["frames"] == 6 and em.counts["squitters"] == 1
+    assert em.counts["aircraft_frames"] == 4
+    em.tick("HFDL13", 1200.5)
+    em.tick("HFDL13", 1800.5)
+    assert f.rows["hfdl_listen"][0]["aircraft_frames"] == 4
 
 
 def test_bad_line_counted():
@@ -87,6 +92,52 @@ def test_listen_span_closes():
     assert row["band"] == "HFDL13" and row["reporter_id"] == "R1"
     assert row["span_s"] == 600 and row["covered_s"] == 600.0
     assert row["frames"] == 2 and row["squitters"] == 1 and row["aircraft_frames"] == 1
+
+
+def test_covered_never_negative_when_clock_steps_back():
+    f = Factory()
+    em = ProbeEmitter("R1", writer_factory=f)
+    em.tick("HFDL13", 1500.0)
+    em.tick("HFDL13", 1300.0)
+    em.tick("HFDL13", 1800.5)
+    assert f.rows["hfdl_listen"][0]["covered_s"] == 0.0
+
+
+def _with_t(line, sec, usec=0):
+    obj = json.loads(line)
+    obj["hfdl"]["t"] = {"sec": sec, "usec": usec}
+    return json.dumps(obj)
+
+
+def test_lpdu_seq_counts_messages_of_one_burst():
+    f = Factory()
+    em = ProbeEmitter("R1", writer_factory=f)
+    em.on_line("HFDL13", LINES[0])
+    em.on_line("HFDL13", LINES[0])
+    em.on_line("HFDL13", LINES[0])
+    assert [r["lpdu_seq"] for r in f.rows["hfdl_frame"]] == [0, 1, 2]
+
+
+def test_lpdu_seq_resets_on_new_time_and_is_per_band():
+    f = Factory()
+    em = ProbeEmitter("R1", writer_factory=f)
+    em.on_line("HFDL13", LINES[0])
+    em.on_line("HFDL13", LINES[0])
+    em.on_line("HFDL8", LINES[0])                       # another band keeps its own counter
+    em.on_line("HFDL13", _with_t(LINES[0], 1795910999))  # new time resets
+    em.on_line("HFDL13", _with_t(LINES[0], 1795910999))
+    rows = f.rows["hfdl_frame"]
+    assert [(r["band"], r["lpdu_seq"]) for r in rows] == [
+        ("HFDL13", 0), ("HFDL13", 1), ("HFDL8", 0), ("HFDL13", 0), ("HFDL13", 1)]
+
+
+def test_lpdu_seq_caps_at_255():
+    f = Factory()
+    em = ProbeEmitter("R1", writer_factory=f)
+    for _ in range(260):
+        em.on_line("HFDL13", LINES[0])
+    seqs = [r["lpdu_seq"] for r in f.rows["hfdl_frame"]]
+    assert seqs[255] == 255 and seqs[-1] == 255 and max(seqs) == 255
 
 
 def test_listen_counts_do_not_depend_on_row_mapper():
@@ -202,10 +253,28 @@ def test_tailer_start_runs_for_on_line_only(tmp_path):
 
 # ── config, daemon, deploy ──
 
-def test_config_default_probe_enabled(tmp_path):
+def test_config_default_probe_disabled():
     from hfdl_recorder.config import load_config
     cfg = load_config(Path(__file__).parent / "fixtures" / "test-config.toml")
-    assert cfg["propagation_probe"]["enabled"] is True
+    assert cfg["propagation_probe"]["enabled"] is False
+
+
+def test_config_probe_can_be_enabled(tmp_path):
+    from hfdl_recorder.config import load_config
+    base = (Path(__file__).parent / "fixtures" / "test-config.toml").read_text()
+    p = tmp_path / "c.toml"
+    p.write_text(base + "\n[propagation_probe]\nenabled = true\n")
+    assert load_config(p)["propagation_probe"]["enabled"] is True
+
+
+def test_config_probe_not_a_table(tmp_path):
+    import pytest
+    from hfdl_recorder.config import load_config
+    base = (Path(__file__).parent / "fixtures" / "test-config.toml").read_text()
+    p = tmp_path / "c.toml"
+    p.write_text('propagation_probe = "yes"\n' + base)
+    with pytest.raises(ValueError, match="propagation_probe"):
+        load_config(p)
 
 
 def test_daemon_builds_tailers_for_probe_alone(tmp_path, monkeypatch):
