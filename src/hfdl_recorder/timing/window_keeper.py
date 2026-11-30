@@ -52,6 +52,12 @@ from hfdl_recorder.bands import HfdlBand
 from hfdl_recorder.timing.channel_status import ANCHOR_POLLS, LISTEN_S, POLL_TIMEOUT_S
 from hfdl_recorder.timing.frame_grid import FRAME_S, FRAMES_PER_DAY, SLOT_S, next_slot_starts
 
+# A station's lag must hold over this many squitters to count as a numbering
+# offset (or to count as agreeing again); another station's agreement with
+# UTC counts as fresh for this long.
+GS_LAG_HOLD = 3
+GS_AGREE_FRESH_S = 3600.0
+
 logger = logging.getLogger(__name__)
 
 OUT_FS = 6000                 # saved rate; the analyser expects it
@@ -231,6 +237,13 @@ class WindowKeeper:
         self._last_prune: Optional[float] = None
         self._current_day: Optional[str] = None   # from the latest window's nominal UTC
         self._frame_bad = False
+        # Per ground station: its recent signed frame lags (ours minus
+        # announced), the offset once its numbering is judged off UTC, and
+        # the last lag and time heard.  Touched by the squitter thread only.
+        self._gs_lags: dict[int, deque] = {}
+        self._gs_offset: dict[int, int] = {}
+        self._gs_last: dict[int, tuple[int, int]] = {}
+        self._gs_mismatch: dict[int, int] = {}
         self._anchor_bad = False           # in a streak of failed anchors
         # Stall watch, in samples fed.  The writer sets _saved_abs (the end
         # of the last saved window); feed() sets _watch_abs while no target
@@ -324,9 +337,14 @@ class WindowKeeper:
                 continue                  # no resolvable list: no information
             announced[int(gs["id"])] = (freqs, entry.get("utc_sync"))
 
-        self._check_frame_index(spdu.get("frame_index"), heard)
-
         src = spdu.get("src") or {}
+        try:
+            src_id = int(src["id"]) if src.get("id") is not None else None
+        except (TypeError, ValueError):
+            src_id = None
+        self._check_frame_index(spdu.get("frame_index"), heard,
+                                src_id, src.get("name"))
+
         new: Optional[_Target] = None
         if src.get("name") in self._chosen:
             gs_id = int(src["id"])
@@ -355,12 +373,20 @@ class WindowKeeper:
                 targets[(new.gs_id, new.freq_khz)] = new
             self._targets = targets
 
-    def _check_frame_index(self, frame_index, heard_abs: int) -> None:
+    def _check_frame_index(self, frame_index, heard_abs: int,
+                           gs_id: Optional[int] = None,
+                           gs_name: Optional[str] = None) -> None:
         """The squitter names its frame; the anchor names the frame now.
 
         A decode lands within the frame it was sent in or the next one, so
-        any other difference means the anchor (or the decode) is wrong by a
-        frame or more.  Counted always; logged once per streak.
+        any other difference means the anchor, the decode or the station's
+        own numbering is off.  One ground station may number its frames off
+        UTC (Santa Cruz, Bolivia runs 7 frames ahead).  The lag of each
+        station is tracked: a station whose lag holds at one nonzero value
+        while another station agrees with UTC is logged once and no longer
+        judges the anchor.  The anchor warning fires when a station that
+        does not stand alone in disagreeing finds no other station in
+        agreement; it is logged once per streak.
         """
         a = self._anchor
         if frame_index is None or a is None or a.gen != self._gen:
@@ -368,12 +394,48 @@ class WindowKeeper:
         head_utc = a.utc + (heard_abs - a.abs_) / self._fs
         ours = math.floor(head_utc / FRAME_S) % FRAMES_PER_DAY
         lag = (ours - int(frame_index)) % FRAMES_PER_DAY
-        if lag <= 1:
+        if lag > FRAMES_PER_DAY // 2:
+            lag -= FRAMES_PER_DAY            # signed: negative = ahead of UTC
+        agrees = lag in (0, 1)
+        if gs_id is None:
+            gs_id = -1
+        label = f"ground station {gs_id}" + (f" ({gs_name})" if gs_name else "")
+
+        lags = self._gs_lags.setdefault(gs_id, deque(maxlen=GS_LAG_HOLD))
+        lags.append(lag)
+        self._gs_last[gs_id] = (lag, heard_abs)
+        steady = len(lags) == lags.maxlen and len(set(lags)) == 1
+        others_agree = self._others_agree(gs_id, heard_abs)
+
+        off = self._gs_offset.get(gs_id)
+        if off is not None:
+            if all(l in (0, 1) for l in lags) and len(lags) == lags.maxlen:
+                del self._gs_offset[gs_id]
+                logger.info("%s: %s agrees with UTC again; its squitters "
+                            "test the anchor once more", self._band.name, label)
+            elif lag != off and not agrees:
+                del self._gs_offset[gs_id]       # a new lag: judge afresh
+                off = None
+        elif steady and not agrees and others_agree:
+            self._gs_offset[gs_id] = off = lag
+            if lag < 0:
+                how = f"{-lag} frames ahead of"
+            else:
+                how = f"{lag} frames behind"
+            logger.warning("%s: %s numbers its frames %s UTC; its squitters "
+                           "no longer test the anchor", self._band.name,
+                           label, how)
+
+        if agrees:
             if self._frame_bad:
                 self._frame_bad = False
                 logger.info("%s: squitter frame_index agrees with the anchor again",
                             self._band.name)
             return
+        self._gs_mismatch[gs_id] = self._gs_mismatch.get(gs_id, 0) + 1
+        self._stats[f"frame_mismatch_gs{gs_id}"] = self._gs_mismatch[gs_id]
+        if gs_id in self._gs_offset or others_agree:
+            return                    # that station's own numbering, not the anchor
         self._stats["frame_mismatch"] += 1
         if not self._frame_bad:
             self._frame_bad = True
@@ -382,6 +444,11 @@ class WindowKeeper:
                 "%d; the anchor or the decode is off by a frame or more "
                 "(further mismatches counted, not logged)",
                 self._band.name, int(frame_index), ours)
+
+    def _others_agree(self, gs_id: int, heard_abs: int) -> bool:
+        limit = GS_AGREE_FRESH_S * self._fs
+        return any(g != gs_id and lag in (0, 1) and heard_abs - t <= limit
+                   for g, (lag, t) in self._gs_last.items())
 
     def _in_band(self, freq_khz: int) -> bool:
         f_mix = freq_khz * 1000 - self._band.center_hz

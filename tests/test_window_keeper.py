@@ -780,3 +780,56 @@ def test_a_quiet_band_is_no_stall(tmp_path, caplog):
     finally:
         k.stop()
     assert not [r for r in caplog.records if "no squitter window saved" in r.message]
+
+
+# -- per-station frame numbering --
+
+SC = (13, "Santa Cruz, Bolivia")
+RH = (4, "Riverhead, New York")
+SF = (1, "San Francisco, California")
+
+
+def _gs_run(tmp_path, caplog, seq):
+    """seq: (station, lag_frames) pairs, fed one squitter each."""
+    s = Stream(FRAME0 + 1.0, rtp0=11)
+    k = _keeper(tmp_path, s)
+    caplog.set_level(logging.INFO, logger="hfdl_recorder.timing.window_keeper")
+    try:
+        s.run(k, 20.0)
+        base = _frame_of(s.utc)
+        for (gid, name), lag in seq:
+            k.note_squitter(spdu(gid, name, 13312, 5,
+                                 frame_index=(base - lag) % 2700))
+    finally:
+        k.stop()
+    return k, [r.getMessage() for r in caplog.records]
+
+
+def test_offset_station_logged_once_and_no_anchor_warning(tmp_path, caplog):
+    seq = [(RH, 0)] + [(SC, -7), (RH, 0), (SF, 0)] * 6
+    k, msgs = _gs_run(tmp_path, caplog, seq)
+    station = [m for m in msgs if "numbers its frames" in m]
+    assert len(station) == 1
+    assert "ground station 13 (Santa Cruz, Bolivia)" in station[0]
+    assert "7 frames ahead of UTC" in station[0]
+    assert not [m for m in msgs if "the anchor or the decode" in m]
+    assert k.stats()["frame_mismatch"] == 0
+    assert k.stats()["frame_mismatch_gs13"] == 6
+
+
+def test_all_stations_off_together_warns_about_the_anchor(tmp_path, caplog):
+    seq = [(SC, -7), (RH, -7), (SF, -7)] * 3
+    k, msgs = _gs_run(tmp_path, caplog, seq)
+    assert len([m for m in msgs if "the anchor or the decode" in m]) == 1
+    assert not [m for m in msgs if "numbers its frames" in m]
+    assert k.stats()["frame_mismatch"] == 9
+
+
+def test_offset_station_trusted_again_when_lag_returns(tmp_path, caplog):
+    seq = ([(RH, 0)] + [(SC, -7), (RH, 0)] * 4
+           + [(SC, 0), (RH, 0)] * 4 + [(SC, -40)])
+    k, msgs = _gs_run(tmp_path, caplog, seq)
+    assert len([m for m in msgs if "numbers its frames" in m]) == 1
+    assert len([m for m in msgs if "agrees with UTC again" in m]) == 1
+    assert 13 not in k._gs_offset          # trusted again
+    assert not [m for m in msgs if "the anchor or the decode" in m]
