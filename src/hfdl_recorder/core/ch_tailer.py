@@ -380,16 +380,16 @@ class ChTailer:
         if (self._writer is None and self._on_squitter is None
                 and self._on_line is None):
             return
+        try:
+            stat = self._json_path.stat()
+        except FileNotFoundError:
+            return          # no file, no tick: nothing was listened to
         if self._on_tick is not None:
             try:
                 self._on_tick(self._band_name, time.time())
             except Exception:  # noqa: BLE001 - reading must go on
                 logger.debug("ch_tailer band=%s: on_tick failed",
                              self._band_name, exc_info=True)
-        try:
-            stat = self._json_path.stat()
-        except FileNotFoundError:
-            return
         size = stat.st_size
         if size < self._last_pos:
             self._last_pos = 0

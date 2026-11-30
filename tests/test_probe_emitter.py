@@ -179,6 +179,16 @@ def test_on_line_and_on_tick(tmp_path):
     assert len(lines) == 2 and len(ticks) == n + 1
 
 
+def test_missing_file_gives_no_tick(tmp_path):
+    from hfdl_recorder.core.ch_tailer import ChTailer
+    ticks = []
+    t = ChTailer(json_path=tmp_path / "absent.json", band_name="HFDL13", radiod_id="x",
+                 stage_spots=False, on_line=lambda b, ln: None,
+                 on_tick=lambda b, now: ticks.append(now))
+    t._poll_once()
+    assert ticks == []
+
+
 def test_tailer_start_runs_for_on_line_only(tmp_path):
     from hfdl_recorder.core.ch_tailer import ChTailer
     t = ChTailer(json_path=tmp_path / "b.json", band_name="HFDL13", radiod_id="x",

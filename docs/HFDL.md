@@ -325,7 +325,9 @@ decoded frame into three kinds of row for wd30's sigmondb, and nothing else.
   per listed frequency, flagged heard or only listening.
 - `hfdl_listen`: one row per band per ten-minute span, with the seconds the
   recorder listened and the frame, squitter and aircraft-frame counts.  A span
-  with no traffic still writes its row, which proves the receiver listened.
+  with no traffic still writes its row. The row shows that the band's JSON file
+  existed and the reader polled it for `covered_s` seconds; it cannot show that
+  dumphfdl itself stayed alive.
 
 What never goes: ACARS text, flight numbers, registrations, and the station's
 own coordinates.  A frame the decoder flags as errored writes no row.  Rows
