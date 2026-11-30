@@ -84,6 +84,9 @@ GAP_HISTORY = 64              # blocks with zero-fill remembered for the meta
 # largest ever: one long zero-fill (B2 2026-11-28: 19 s) once made every
 # later window "too late" until a restart.
 RECENT_BLOCKS = 64
+# Warn once when live targets have gone this long, in samples fed, without
+# one saved window (hfdl-window-stall: B2 saved nothing for 15 h, 11-28/29).
+STALL_WARN_S = 600.0
 WRITER_NICE = 10              # added to the process's niceness, writer thread only
 
 # GPS epoch minus Unix epoch, and GPS minus UTC.  Only the 5 s run check
@@ -229,6 +232,13 @@ class WindowKeeper:
         self._current_day: Optional[str] = None   # from the latest window's nominal UTC
         self._frame_bad = False
         self._anchor_bad = False           # in a streak of failed anchors
+        # Stall watch, in samples fed.  The writer sets _saved_abs (the end
+        # of the last saved window); feed() sets _watch_abs while no target
+        # is live, and _stalled when it warns.  Ints and a bool, replaced
+        # whole: a race costs at most one extra log line.
+        self._saved_abs = 0
+        self._watch_abs = 0
+        self._stalled = False
 
         self._stats = {
             "saved": 0, "dropped_queue": 0, "dropped_disk": 0,
@@ -420,6 +430,7 @@ class WindowKeeper:
                 (self._head_abs, n, int(gap_samples)),)
         self._head_abs += n
         self._expect_rtp = (rtp_start + n) & 0xFFFFFFFF
+        self._check_stall()
 
         anchor = self._anchor
         if anchor is None or anchor.gen != self._gen:
@@ -431,6 +442,29 @@ class WindowKeeper:
             self._next_plan_abs = self._head_abs + int(PLAN_EVERY_S * self._fs)
             self._plan(anchor)
         self._dispatch()
+
+    def _check_stall(self) -> None:
+        """Warn once when live targets have gone STALL_WARN_S of samples
+        without a saved window.  A band with no live target has nothing to
+        save and never stalls; a low disk has its own warning."""
+        since = max(self._saved_abs, self._watch_abs)
+        if self._stalled or self._head_abs - since < STALL_WARN_S * self._fs:
+            return
+        targets = self._live_targets()
+        if not targets or self._disk_low:
+            self._watch_abs = self._head_abs
+            return
+        self._stalled = True
+        st = self._stats
+        anchor = self._anchor
+        logger.warning(
+            "%s: no squitter window saved for %.0f s with %d live target(s) "
+            "(anchored=%s skipped_late=%d dropped_overrun=%d dropped_queue=%d "
+            "anchor_failures=%d errors=%d); saved stays at %d",
+            self._band.name, (self._head_abs - since) / self._fs, len(targets),
+            anchor is not None and anchor.gen == self._gen, st["skipped_late"],
+            st["dropped_overrun"], st["dropped_queue"], st["anchor_failures"],
+            st["errors"], st["saved"])
 
     def _new_generation(self, rtp_start: int, first: bool) -> None:
         """A discontinuity: the old anchor and every unfinished window go."""
@@ -645,6 +679,11 @@ class WindowKeeper:
                 pass
             raise
         self._stats["saved"] += 1
+        self._saved_abs = max(self._saved_abs, job.end_abs)
+        if self._stalled:
+            self._stalled = False
+            logger.info("%s: squitter windows saving again (saved=%d)",
+                        self._band.name, self._stats["saved"])
 
     def _make_taper(self) -> np.ndarray:
         f = np.fft.fftfreq(self._n_out_ext, 1.0 / OUT_FS)

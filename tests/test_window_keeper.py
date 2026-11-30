@@ -719,3 +719,64 @@ def test_ring_slack_covers_a_failing_anchor():
     worst = cs.LISTEN_S + cs.ANCHOR_POLLS * cs.POLL_TIMEOUT_S
     assert wk.ANCHOR_WORST_S == worst
     assert wk.RING_SLACK_S >= worst + wk.WRITER_SAVE_S
+
+
+def _flaky_anchor(stream, works_from_utc):
+    """An anchor that fails until the stream reaches ``works_from_utc``."""
+    def fn(rtp):
+        if stream.true_utc(rtp) < works_from_utc:
+            raise RuntimeError("no authority")
+        return stream.anchor_fn(rtp)
+    return fn
+
+
+def _heard_every_frame(keeper):
+    """An on_block hook that hears the squitter once per frame."""
+    last = {"frame": None}
+    def hook(utc):
+        frame = int((utc - FRAME0) // 32)
+        if frame != last["frame"]:
+            last["frame"] = frame
+            keeper.note_squitter(spdu(4, "Riverhead, New York", 13312, 5))
+    return hook
+
+
+def test_a_stalled_keeper_warns_once_then_says_when_saving_resumes(tmp_path, caplog):
+    """hfdl-window-stall: B2 saved nothing for 15 h and said nothing that
+    looked like a fault.  With targets live and no window saved for 10 min,
+    the keeper warns once; the next save says so.  mutation check: drop the
+    stall check, and no WARNING names the stall."""
+    s = Stream(FRAME0 + 1.0, rtp0=5, block_s=0.5)
+    k = WindowKeeper(band=BAND, fs=FS, out_dir=tmp_path, ground_stations=CHOSEN,
+                     anchor_fn=_flaky_anchor(s, FRAME0 + 1.0 + 660.0),
+                     counter_map_fn=lambda: None, min_free_gb=0.0)
+    k.start()
+    caplog.set_level(logging.INFO, logger="hfdl_recorder.timing.window_keeper")
+    try:
+        s.run(k, 700.0, on_block=_heard_every_frame(k), pace=False)
+        k.flush()
+        time.sleep(0.2)
+        s.run(k, 70.0, on_block=_heard_every_frame(k))
+        _settle(k)
+    finally:
+        k.stop()
+    stalls = [r for r in caplog.records
+              if r.levelno == logging.WARNING and "no squitter window saved" in r.message]
+    assert len(stalls) == 1, [r.message for r in caplog.records]
+    assert "live target" in stalls[0].message
+    assert k.stats()["saved"] >= 1
+    assert any(r.levelno == logging.INFO and "saving again" in r.message
+               for r in caplog.records), [r.message for r in caplog.records]
+
+
+def test_a_quiet_band_is_no_stall(tmp_path, caplog):
+    """No squitter heard, no target live: nothing to save, nothing stalls."""
+    s = Stream(FRAME0 + 1.0, rtp0=5, block_s=0.5)
+    k = _keeper(tmp_path, s)
+    caplog.set_level(logging.INFO, logger="hfdl_recorder.timing.window_keeper")
+    try:
+        s.run(k, 700.0, pace=False)
+        _settle(k)
+    finally:
+        k.stop()
+    assert not [r for r in caplog.records if "no squitter window saved" in r.message]
