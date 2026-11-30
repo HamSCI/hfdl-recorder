@@ -833,3 +833,19 @@ def test_offset_station_trusted_again_when_lag_returns(tmp_path, caplog):
     assert len([m for m in msgs if "agrees with UTC again" in m]) == 1
     assert 13 not in k._gs_offset          # trusted again
     assert not [m for m in msgs if "the anchor or the decode" in m]
+
+
+def test_anchor_goes_bad_after_a_quiet_station_last_agreed(tmp_path, caplog):
+    # all agree; the anchor then goes 2 frames off; SC is not heard again
+    seq = [(SC, 0), (RH, 0), (SF, 0)] + [(RH, 2), (SF, 2)] * 6
+    k, msgs = _gs_run(tmp_path, caplog, seq)
+    assert [m for m in msgs if "the anchor or the decode" in m]
+    assert not [m for m in msgs if "numbers its frames" in m]
+
+
+def test_offset_station_lag_alternating_is_logged_once(tmp_path, caplog):
+    seq = [(RH, 0)] + [(SC, -7), (RH, 0), (SC, -7), (RH, 0), (SC, -7),
+                       (RH, 0), (SC, -6), (RH, 1)] * 4
+    k, msgs = _gs_run(tmp_path, caplog, seq)
+    assert len([m for m in msgs if "numbers its frames" in m]) == 1
+    assert not [m for m in msgs if "the anchor or the decode" in m]
