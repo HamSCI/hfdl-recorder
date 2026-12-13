@@ -164,10 +164,13 @@ def _measures(**over):
         p95={"b4": dict(v2=5.3, fit=5.0), "ac0g-nd": dict(v2=4.9, fit=4.8)},
         rsd={"b4": dict(v2=0.62, fit=0.64), "ac0g-nd": dict(v2=0.65, fit=0.60)},
         keying={"Riverhead": dict(v2=0.15, fit=0.15), "Molokai": dict(v2=0.23, fit=0.24)},
-        check3={(4, "ac0g-nd", "b4"): dict(v2=(0.5e-3, 100), fit=(0.5e-3, 100)),
+        check3={(4, "ac0g-nd", "b4"): dict(v2=(0.5e-3, 100), fit=(0.3e-3, 100)),
+                (4, "ac0g-nd", "k3lr"): dict(v2=(0.5e-3, 100), fit=(0.54e-3, 100)),
+                (4, "b4", "k3lr"): dict(v2=(0.5e-3, 100), fit=(0.9e-3, 100)),
                 (1, "ac0g-nd", "b4"): dict(v2=(0.5e-3, 100), fit=(0.9e-3, 100)),
-                (4, "b4", "k3lr"): dict(v2=(0.5e-3, 49), fit=(0.9e-3, 49))},
-        honesty={"split": {"b4": dict(rms=1.0, n=10)}, "synthetic": 1.0},
+                (4, "b4", "w2naf"): dict(v2=(0.5e-3, 49), fit=(0.9e-3, 49))},
+        honesty={"split": {"b4": dict(rms=1.0, n=10, robust=1.0, out_share=0.0)},
+                 "synthetic": 1.0},
     )
     m.update(over)
     return m
@@ -175,31 +178,69 @@ def _measures(**over):
 
 def test_verdicts():
     v = fr.verdicts(_measures())
-    assert v["false_jumps"] == {"Riverhead": "pass", "Molokai": "pass"}
-    assert v["p95"] == {"b4": "pass", "ac0g-nd": "pass"}
-    assert v["rsd"] == {"b4": "pass", "ac0g-nd": "pass"}      # 0.64 <= 0.62 * 1.05
-    assert v["keying"] == {"Riverhead": "pass", "Molokai": "pass"}
-    assert v["check3"][(4, "ac0g-nd", "b4")] == "pass"
-    assert v["check3"][(1, "ac0g-nd", "b4")] == "not scored"   # San Francisco
-    assert v["check3"][(4, "b4", "k3lr")] == "n < 50"
+    assert v["false_jumps"]["Riverhead"] == "pass"
+    assert v["keying"]["Riverhead"] == "pass"
+    assert v["check3"][(4, "ac0g-nd", "b4")] == "pass"                 # 0.6 x
+    assert v["check3"][(4, "ac0g-nd", "k3lr")].startswith(fr.R_SAMPLE)  # +8 %
+    assert v["check3"][(4, "b4", "k3lr")] == "fail"                    # 1.8 x
+    assert v["check3"][(1, "ac0g-nd", "b4")] == "not scored"           # San Francisco
+    assert v["check3"][(4, "b4", "w2naf")] == "n < 50"
     assert v["honesty"] == {"split:b4": "pass", "synthetic": "pass"}
-    assert v["overall"]["fail"] == 0
+    assert v["overall"]["fail"] == 1
+
+
+def test_unresolvable_measures_read_not_resolvable():
+    v = fr.verdicts(_measures())
+    for k in ("b4", "ac0g-nd"):
+        assert v["p95"][k].startswith(fr.R_SAMPLE) and "keying error" in v["p95"][k]
+        assert v["rsd"][k].startswith(fr.R_SAMPLE)
+    assert v["false_jumps"]["Molokai"].startswith(fr.R_SAMPLE)
+    assert "Molokai" in v["false_jumps"]["Molokai"]
+    assert v["keying"]["Molokai"].startswith(fr.R_SAMPLE)
+    assert v["overall"]["unresolved"] == 4 + 2 + 1
 
 
 def test_verdicts_outside():
     m = _measures(
         false_jumps={"Riverhead": dict(v2=141, fit=71)},
-        p95={"b4": dict(v2=5.3, fit=5.3)},
-        rsd={"b4": dict(v2=0.62, fit=0.66)},
-        keying={"Molokai": dict(v2=0.23, fit=0.25)},
-        honesty={"split": {"b4": dict(rms=1.6, n=10)}, "synthetic": 0.6})
+        keying={"Riverhead": dict(v2=0.15, fit=0.19)},
+        honesty={"split": {"b4": dict(rms=1.6, n=10, robust=1.0, out_share=0.0)},
+                 "synthetic": 0.6})
     v = fr.verdicts(m)
     assert v["false_jumps"]["Riverhead"] == "fail"
-    assert v["p95"]["b4"] == "fail"
-    assert v["rsd"]["b4"] == "fail"
-    assert v["keying"]["Molokai"] == "fail"
+    assert v["keying"]["Riverhead"] == "fail"
     assert v["honesty"] == {"split:b4": "fail", "synthetic": "fail"}
-    assert v["overall"]["fail"] >= 6
+
+
+def test_honesty_outlier_share():
+    rows = [_row(delta=20e-5, sigma=1e-5, t=1000.0 + i) for i in range(2)]   # z = 20
+    rows += [_row(delta=1e-5, sigma=1e-5, t=2000.0 + i) for i in range(6)]
+    assert fr.honesty(rows)["split"]["b4"]["out_share"] == pytest.approx(0.25)
+
+
+def _full():
+    m = _measures(
+        false_jumps={"Riverhead": dict(v2=93, fit=89)},
+        keying={"Riverhead": dict(v2=0.33, fit=0.45)})
+    m["verdicts"] = fr.verdicts(m)
+    m["honesty"]["split"]["b4"].update(rms=15.4, robust=3.5, out_share=0.16)
+    m["common_view"] = {"Riverhead": {"v2": dict(pairs=4, median=0.86),
+                                      "fit": dict(pairs=4, median=1.00)}}
+    m["fail_rate"] = dict(of_v2=2.6, of_all=2.2, n=845)
+    return m
+
+
+def test_summary_five_lines_from_measures():
+    lines = fr.summary(_full())
+    assert len(lines) == 5
+    assert [ln[:2] for ln in lines] == ["1.", "2.", "3.", "4.", "5."]
+    text = "\n".join(lines)
+    assert "93 to 89" in text and "0.33 to 0.45" in text and "+36 %" in text
+    assert "0.86 to 1.00" in text and "+16 %" in text
+    assert "2.6 %" in text and "1.25 %" in text
+    assert "3.5 to 3.5" in text and "16 to 16 %" in text
+    assert "cannot show" in lines[3]
+    assert "Michael decides" in lines[4]
 
 
 def test_load_rows_dedups_by_window_key(tmp_path):
