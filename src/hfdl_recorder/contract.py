@@ -18,11 +18,16 @@ from hfdl_recorder.config import (
     get_enabled_bands,
     resolve_radiod_status,
 )
+from hfdl_recorder.storage_expire import (
+    RETENTION_DAYS as SQUITTER_RETENTION_DAYS,
+    TARGET as SQUITTER_TARGET,
+)
 from hfdl_recorder.version import GIT_INFO
 
 logger = logging.getLogger(__name__)
 
 CONTRACT_VERSION = "0.8"
+SQUITTER_SCHEMA = 3     # timing/batch.py SCHEMA_VERSION; a test keeps them equal
 
 
 def build_inventory(config: dict, config_path: Path) -> dict:
@@ -93,6 +98,16 @@ def build_inventory(config: dict, config_path: Path) -> dict:
                 "schema_ref":     None,
                 "retention_days": 365,
                 "mb_per_day":     5,
+            },
+            # The squitter batch's local rows in sigmond's sink.  Nothing
+            # uploads them; `storage expire` deletes them past the retention.
+            {
+                "kind":           "service",
+                "target":         SQUITTER_TARGET,
+                "schema_ref":     f"hfdl:{SQUITTER_SCHEMA}",
+                "retention_days": SQUITTER_RETENTION_DAYS,
+                "mb_per_day":     10,
+                "expires":        True,
             },
         ]
 

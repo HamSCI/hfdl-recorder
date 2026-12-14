@@ -222,7 +222,11 @@ Sections implemented:
   `/var/lib/hfdl-recorder/squitters/<radiod_id>/<YYYYMMDD>/<gs>-<kHz>-<frame>.npz`,
   each with a `.done` marker once analysed (it holds the analyser version)
 - Squitter timing rows: `hfdl.squitter_timing` in `/var/lib/sigmond/sink.db`
-  (local rows, never uploaded; no automatic trim)
+  (local rows, never uploaded).  `hfdl-recorder storage expire --target
+  hfdl.squitter_timing --days N` deletes them past 7 days (inventory sink
+  `expires: true`; sigmond's hourly `smd storage expire` calls it; an
+  operator overrides N in `/etc/sigmond/storage.toml [retention]`).  Only
+  rows with producer hfdl-recorder and local = 1 go (`storage_expire.py`).
 - Squitter labels read, never written: hf-timestd's T3 shadow minute rows
   (`/var/lib/timestd/t3_shadow`, the T6 anchor) and its authority history
   (`/var/lib/timestd/authority_history.db`, `mode=ro`).  Each row names the

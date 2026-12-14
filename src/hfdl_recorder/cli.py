@@ -7,6 +7,7 @@ Subcommands:
     daemon      — long-running supervisor of per-band dumphfdl subprocesses
     status      — health check
     label-check — compare HFDL UTC labels with hf-timestd's
+    storage     — `storage expire` (contract 17.7): local squitter_timing retention
 """
 
 from __future__ import annotations
@@ -218,6 +219,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="analyse at most this many windows per run")
     _add_common(sub_sq)
 
+    from hfdl_recorder.storage_expire import add_expire_verb
+    add_expire_verb(subparsers)
+
     return parser
 
 
@@ -236,7 +240,7 @@ def _parse_since(text):
 
 def main():
     _contract_quiet = any(
-        arg in ("inventory", "validate", "version")
+        arg in ("inventory", "validate", "version", "storage")
         for arg in sys.argv[1:3]
     )
 
@@ -264,7 +268,7 @@ def main():
 
     args = parser.parse_args()
 
-    if args.log_level and not _contract_quiet:
+    if getattr(args, "log_level", None) and not _contract_quiet:
         level_name = args.log_level.upper()
         if hasattr(logging, level_name):
             root.setLevel(getattr(logging, level_name))
@@ -286,6 +290,11 @@ def main():
         sys.exit(run_label_check(args))
     elif args.command == "squitter-analyze":
         sys.exit(_handle_squitter_analyze(args, parser))
+    elif args.command == "storage":
+        func = getattr(args, "func", None)
+        if func is None:
+            parser.parse_args(["storage", "--help"])
+        sys.exit(func(args))
     else:
         parser.print_help()
         sys.exit(1)
