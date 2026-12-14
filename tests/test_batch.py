@@ -563,10 +563,40 @@ def test_sigmondb_writers_are_not_local_and_name_the_producer(tmp_path):
     calls = _run_calls(tmp_path)
     kw = {c["table"]: c for c in calls}
     assert calls[0]["table"] == "squitter_timing" and calls[0]["local"] is True
-    for t in ("arrival", "capture"):
+    for t in ("arrival", "capture", "hfdl_squitter"):
         assert (kw[t]["mode"], kw[t]["schema_version"], kw[t]["producer"]) == (
             "sigmondb", 1, "hfdl-recorder")
         assert not kw[t].get("local")
+
+
+def test_every_analysed_window_ships_one_squitter_row(tmp_path):
+    """The local squitter_timing row stays 7 days; its shipped twin goes to wd30."""
+    fac = Factory()
+    _window(tmp_path / "win", 0.012, frame=0)
+    _window(tmp_path / "win", 0.012, frame=1, x=np.zeros(4000, complex))   # not found
+    _, counts = _run(tmp_path, fac, reporter_id="AC0G/B4")
+    local = fac.writer.inserts
+    shipped = fac.writers["hfdl_squitter"].inserts
+    assert len(local) == 2 and len(shipped) == 2 and counts["squitters"] == 2
+    assert [s["window_file"] for s in shipped] == [r["window_file"] for r in local]
+    assert {s["found"] for s in shipped} == {0, 1}
+    assert all(s["reporter_id"] == "AC0G/B4" for s in shipped)
+
+
+def test_a_failed_squitter_flush_marks_nothing(tmp_path):
+    _window(tmp_path / "win", 0.0123)
+    fac = Factory()
+    fac.writers["hfdl_squitter"] = FakeWriter(fail_flush=True)
+    _, counts = _run(tmp_path, fac)
+    assert _dones(tmp_path) == [] and counts["stopped"]
+
+
+def test_no_sink_mode_ships_no_squitter_rows(tmp_path):
+    _window(tmp_path / "win", 0.0123)
+    fac = Factory()
+    batch.run_batch(tmp_path / "win", registration_dir=tmp_path / "reg",
+                    sink=False, jsonl_path=tmp_path / "o.jsonl", writer_factory=fac)
+    assert not any(c.get("table") == "hfdl_squitter" for c in fac.calls)
 
 
 def test_one_capture_per_frequency_per_run(tmp_path):
@@ -991,3 +1021,23 @@ def test_window_row_matches_row_for(tmp_path):
     arr = batch.time_squitter(x, float(meta["fs"]), float(meta["t0_utc"]),
                               float(meta["nominal_utc"]))
     assert batch.window_row(p, meta, arr, regs) == batch._row_for(p, regs)
+
+
+def test_deploy_ships_hfdl_squitter_behind_its_own_feature():
+    """hs-uploader must map sigmondb.hfdl_squitter before sigmond renders this pipeline;
+    an older one logs "no chirp/ mapping" and drops the rows."""
+    import tomllib
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    with open(root / "deploy.toml", "rb") as fh:
+        pipes = {p["name"]: p for p in tomllib.load(fh)["hs_uploader"]["pipeline"]}
+    p = pipes["hfdl-sigmondb-squitter"]
+    assert p["requires_features"] == ["sigmondb-tar", "sigmondb-hfdl-squitter"]
+    src = p["source"]
+    assert (src["type"], src["database"], src["table"], src["producer"]) == (
+        "sqlite", "sigmondb", batch.SQUITTER_TABLE, "hfdl-recorder")
+    assert src["accepted_schema_versions"] == [batch.sigmondb_rows.SCHEMA_VERSION]
+    tr = p["transport"]
+    assert tr["primary_table_name"] == "sigmondb.hfdl_squitter"
+    assert tr["tar_tag"] == "chirp-hfdl-squitter"
+    assert tr["name"] == "wsprdaemon-tar-sftp:sigmondb-hfdl_squitter"

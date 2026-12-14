@@ -172,3 +172,57 @@ def test_capture_counts_label_origins():
     assert c["engineering"]["n_origin:t4"] == "2"
     assert c["engineering"]["n_origin:t6_anchor"] == "1"
     assert c["origin"] == "t6_anchor"     # the capture block stays T6's
+
+
+# ------------------------------------------------ hfdl_squitter: the window row shipped
+
+
+def test_squitter_row_carries_the_columns_in_order():
+    from hfdl_recorder.timing.sigmondb_rows import SQUITTER_COLUMNS, squitter_for
+    s = squitter_for(T6ROW, "AC0G/B4")
+    assert tuple(s) == SQUITTER_COLUMNS
+    assert s["reporter_id"] == "AC0G/B4" and s["tx_id"] == "hfdl:4"
+    assert s["time"] == utc_iso(T6ROW["nominal_utc"])
+    assert s["centre_hz"] == T6ROW["freq_khz"] * 1e3
+    assert s["schema_version"] == 1
+    assert s["detector_version"] == f"hfdl-analyzer-{T6ROW['analyzer_version']}"
+    assert s["delay_counter_s"] == T6ROW["delay_counter_s"]
+    assert s["t0_utc"] == T6ROW["t0_utc"] and s["nominal_utc"] == T6ROW["nominal_utc"]
+
+
+def test_squitter_row_booleans_go_as_integers():
+    """wd30's ingest refuses a bool in a UInt8 column."""
+    from hfdl_recorder.timing.sigmondb_rows import squitter_for
+    s = squitter_for(T6ROW, "")
+    assert s["found"] == 1 and type(s["found"]) is int
+    assert s["utc_sync"] in (0, 1, None) and type(s["utc_sync"]) is not bool
+    s = squitter_for({**T6ROW, "found": False, "utc_sync": None}, "")
+    assert s["found"] == 0 and s["utc_sync"] is None
+
+
+def test_squitter_row_keeps_every_other_field_in_engineering():
+    from hfdl_recorder.timing.sigmondb_rows import SQUITTER_COLUMNS, squitter_for
+    row = {**T6ROW, "counter_map": json.dumps({"input_epoch_gps_s": 1.5}),
+           "some_new_meta_key": 3.25, "empty": None}
+    eng = squitter_for(row, "")["engineering"]
+    assert eng["counter_map"] == row["counter_map"]
+    assert eng["some_new_meta_key"] == "3.25" and eng["empty"] == ""
+    assert all(isinstance(v, str) for v in eng.values())
+    assert not set(eng) & set(SQUITTER_COLUMNS)
+    for gone in ("gs_id", "freq_khz", "analyzer_version"):    # in tx_id, centre_hz, detector
+        assert gone not in eng
+
+
+def test_a_not_found_window_still_ships():
+    from hfdl_recorder.timing.sigmondb_rows import squitter_for
+    row = {**T6ROW, "found": False, "delay_s": None, "delay_counter_s": None,
+           "snr_db": None, "reason": "no_peak"}
+    s = squitter_for(row, "")
+    assert s["found"] == 0 and s["reason"] == "no_peak" and s["delay_s"] is None
+
+
+def test_a_row_without_time_or_station_gives_none():
+    from hfdl_recorder.timing.sigmondb_rows import squitter_for
+    assert squitter_for({**T6ROW, "nominal_utc": None}, "") is None
+    assert squitter_for({**T6ROW, "gs_id": None}, "") is None
+    assert squitter_for({**T6ROW, "freq_khz": None}, "") is None

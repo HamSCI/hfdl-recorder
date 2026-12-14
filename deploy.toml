@@ -221,6 +221,40 @@ remote_path = "upload"
 base = 2.0
 cap_sec = 900.0
 
+# Every analysed squitter window, found or not (Michael, 2026-12-14): the
+# local squitter_timing row in sigmondb form.  The local row stays 7 days for
+# the station; this one ships and leaves the sink on ack.  It needs an
+# hs-uploader that maps sigmondb.hfdl_squitter to chirp/.../hfdl_squitter.jsonl
+# and offers "sigmondb-hfdl-squitter"; until then sigmond renders no pipeline
+# and the rows wait in the sink.
+[[hs_uploader.pipeline]]
+name = "hfdl-sigmondb-squitter"
+requires_features = ["sigmondb-tar", "sigmondb-hfdl-squitter"]
+batch_limit = 5000
+[hs_uploader.pipeline.source]
+type = "sqlite"
+database = "sigmondb"
+table = "hfdl_squitter"
+accepted_schema_versions = [1]
+producer = "hfdl-recorder"          # no start_at: the rows are new; ship from the first
+[hs_uploader.pipeline.transport]
+type = "wsprdaemon_tar"
+name = "wsprdaemon-tar-sftp:sigmondb-hfdl_squitter"
+servers = ["gw1.wsprdaemon.org", "gw2.wsprdaemon.org"]
+version = "4.0"
+receiver = "{call_pathsafe}"
+compression = "bz2"
+tar_root = "wsprdaemon"
+primary_table_name = "sigmondb.hfdl_squitter"
+tar_tag = "chirp-hfdl-squitter"
+[hs_uploader.pipeline.transport.ftp_fallback]
+servers = ["gw2.wsprdaemon.org"]
+ftp_user = "noisegraphs"
+remote_path = "upload"
+[hs_uploader.pipeline.retry]
+base = 2.0
+cap_sec = 900.0
+
 # CONTRACT v0.6 §17 — decoded messages are not stored in the sink
 # (Michael, 2026-11-13).  dumphfdl still writes its per-band JSON spool
 # at `/var/lib/hfdl-recorder/<radiod_id>/<band>.json` and feeds

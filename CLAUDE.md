@@ -227,6 +227,10 @@ Sections implemented:
   `expires: true`; sigmond's hourly `smd storage expire` calls it; an
   operator overrides N in `/etc/sigmond/storage.toml [retention]`).  Only
   rows with producer hfdl-recorder and local = 1 go (`storage_expire.py`).
+  Each window also writes a non-local `sigmondb.hfdl_squitter` row (same
+  fields, `timing/sigmondb_rows.py` `squitter_for`) that hs-uploader ships to
+  wd30 through the `hfdl-sigmondb-squitter` pipeline, once hs-uploader offers
+  the `sigmondb-hfdl-squitter` feature.
 - Squitter labels read, never written: hf-timestd's T3 shadow minute rows
   (`/var/lib/timestd/t3_shadow`, the T6 anchor) and its authority history
   (`/var/lib/timestd/authority_history.db`, `mode=ro`).  Each row names the

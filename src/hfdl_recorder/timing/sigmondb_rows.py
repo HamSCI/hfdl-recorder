@@ -22,6 +22,14 @@ Three choices differ from the back-fill on purpose:
   "assumed", origin "t6_anchor".
 
 Rows arrive typed as batch._row_for builds them: counter_map a JSON string or None.
+
+hfdl_squitter (2026-12-14, Michael: the squitter rows go upstream too).  One row per analysed
+window, found or not: the local squitter_timing row in sigmondb form.  The sink deletes a
+shipped row on ack and never ships a local one, so the batch writes two rows per window: the
+local one (pruned at 7 days by `storage expire`) and this one, which hs-uploader ships and
+deletes.  SQUITTER_COLUMNS hold the fields worth a typed column; every other field of the
+local row rides in ``engineering`` as text, so a new window-meta key reaches wd30 without a
+schema change.  Booleans go as 0/1: wd30's ingest refuses a bool in a UInt8 column.
 """
 import json
 from datetime import datetime, timedelta
@@ -138,6 +146,70 @@ def arrival_for(row: dict, reporter_id: str) -> Optional[dict]:
         detector_version=_detector(row), schema_version=SCHEMA_VERSION, engineering=eng,
         **prov)
     return {c: a[c] for c in ARRIVAL_COLUMNS}
+
+
+SQUITTER_COLUMNS = (
+    "time", "reporter_id", "tx_id", "centre_hz", "detector_version", "schema_version",
+    "radiod_id", "window_file", "found", "reason", "excluded", "flags",
+    "t0_utc", "nominal_utc", "arrival_utc", "a1_utc", "delay_s", "delay_counter_s",
+    "label_diff_s", "arrival_offset_s", "arrival_input_index",
+    "snr_db", "peak_width_s", "second_peak_ratio", "second_peak_delay_s", "doppler_hz",
+    "lobe_distortion", "prekey_lead_s", "m1_shift",
+    "frame_index", "frame_offset", "t_level_active", "utc_sync", "offset_ns",
+    "anchor_source", "anchor_age_s", "label_origin", "label_sigma_ns", "label_tier_utc",
+    "engineering")
+# Copied as they stand (None stays None).
+_SQ_PLAIN = ("radiod_id", "window_file", "t0_utc", "nominal_utc", "arrival_utc", "a1_utc",
+             "delay_s", "delay_counter_s", "label_diff_s", "arrival_offset_s",
+             "arrival_input_index", "snr_db", "peak_width_s", "second_peak_ratio",
+             "second_peak_delay_s", "doppler_hz", "lobe_distortion", "prekey_lead_s",
+             "anchor_age_s", "label_sigma_ns")
+_SQ_TEXT = ("reason", "excluded", "flags", "t_level_active", "anchor_source", "label_origin",
+            "label_tier_utc")                            # None becomes ""
+_SQ_INT = ("m1_shift", "frame_index", "frame_offset", "offset_ns")
+_SQ_FOLDED = ("gs_id", "freq_khz", "analyzer_version")  # into tx_id, centre_hz, detector
+
+
+def _int_or_none(v):
+    return None if v is None else int(round(float(v)))
+
+
+def _bit(v):
+    return None if v is None else int(bool(v))
+
+
+def _eng_text(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, sort_keys=True)
+    return str(v)
+
+
+def squitter_for(row: dict, reporter_id: str) -> Optional[dict]:
+    """The sigmondb hfdl_squitter row for one analysed window, or None.
+
+    None when the window has no nominal time, ground station or frequency (a batch error
+    row): nothing would place it.
+    """
+    if row.get("nominal_utc") is None or row.get("gs_id") is None \
+            or row.get("freq_khz") is None:
+        return None
+    s = dict(
+        time=utc_iso(row["nominal_utc"]), reporter_id=reporter_id,
+        tx_id=f"hfdl:{int(row['gs_id'])}", centre_hz=float(row["freq_khz"]) * 1e3,
+        detector_version=_detector(row), schema_version=SCHEMA_VERSION,
+        found=int(bool(row.get("found"))), utc_sync=_bit(row.get("utc_sync")))
+    for k in _SQ_PLAIN:
+        s[k] = row.get(k)
+    for k in _SQ_TEXT:
+        v = row.get(k)
+        s[k] = "" if v is None else str(v)
+    for k in _SQ_INT:
+        s[k] = _int_or_none(row.get(k))
+    s["engineering"] = {k: _eng_text(v) for k, v in row.items()
+                        if k not in SQUITTER_COLUMNS and k not in _SQ_FOLDED}
+    return {c: s[c] for c in SQUITTER_COLUMNS}
 
 
 def captures_for(rows: list, reporter_id: str) -> list:

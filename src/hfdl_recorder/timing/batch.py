@@ -15,11 +15,15 @@ With the sink, the batch also writes sigmondb rows that hs-uploader ships to
 wd30 (``timing/sigmondb_rows.py`` maps them).  Each window that gives an
 arrival adds one ``arrival`` row; at the end of the run, one ``capture`` row
 per (frequency, analyser version) covers the windows this run committed.
-Both go to sink mode ``sigmondb``, schema 1, with ``producer``
+Each analysed window also adds one ``hfdl_squitter`` row, found or not: the
+``squitter_timing`` row in sigmondb form, for wd30.  The sink deletes a
+shipped row and never ships a local one, so the local row (kept 7 days, then
+deleted by ``hfdl-recorder storage expire``) and the shipped row are two rows.
+All three go to sink mode ``sigmondb``, schema 1, with ``producer``
 ``hfdl-recorder`` named on the writer: hs-uploader's SQL producer rule holds
-no hfdl entry.  Neither is local; ``squitter_timing`` stays local.  Each row
+no hfdl entry.  None is local; ``squitter_timing`` stays local.  Each row
 carries the instance's ``reporter_id`` (``""`` when the config names none;
-wd30 then takes the tar's site).  A commit flushes all three writers and
+wd30 then takes the tar's site).  A commit flushes all four writers and
 marks windows done only when none stays buffered, so no window counts as
 done before its arrival is durable.  A run that stops on its store still
 writes the captures of the windows it committed.  A row whose arrival cannot
@@ -136,6 +140,7 @@ HISTORY_MAX_AGE_S = 300.0        # authority row in force: no older than this
 AUTHORITY_DB_TIMEOUT_S = 1.0     # sqlite busy timeout; a lock never blocks a run
 SIGMONDB_MODE = "sigmondb"
 SIGMONDB_PRODUCER = "hfdl-recorder"   # named: hs-uploader's SQL rule has no hfdl entry
+SQUITTER_TABLE = "hfdl_squitter"      # sigmondb: every window's row, shipped
 
 _GPS_UNIX_S = 315_964_800        # GPS epoch minus Unix epoch
 _GPS_LEAP_S = 18                 # GPS minus UTC
@@ -563,7 +568,8 @@ def run_batch(window_dir, *, registration_dir=DEFAULT_REGISTRATION_DIR,
     now = time.time() if now is None else float(now)
     counts = {"analysed": 0, "found": 0, "errors": 0, "skipped_done": 0,
               "skipped_since": 0, "deferred": 0, "awaiting_registration": 0,
-              "vanished": 0, "arrivals": 0, "captures": 0, "label_origins": {}}
+              "vanished": 0, "arrivals": 0, "captures": 0, "squitters": 0,
+              "label_origins": {}}
     reporter = reporter_id or ""
     vanished_sample: Optional[Path] = None
     rows: list[dict] = []
@@ -571,7 +577,7 @@ def run_batch(window_dir, *, registration_dir=DEFAULT_REGISTRATION_DIR,
     pending_rows: list[dict] = []   # their rows, as the capture counts them
     committed_rows: list[dict] = [] # rows of windows marked done this run
     writer = None
-    arrival_w = capture_w = None    # sigmondb writers, sink mode only
+    arrival_w = capture_w = squitter_w = None    # sigmondb writers, sink mode only
     no_arrival = 0                  # found rows the mapping refused
     found_mapped = 0                # found rows offered to the mapping
     no_arrival_sample: Optional[str] = None
@@ -582,7 +588,7 @@ def run_batch(window_dir, *, registration_dir=DEFAULT_REGISTRATION_DIR,
         factory = lambda **kw: _FileSink(csv_path, jsonl_path)   # noqa: E731
 
     def writers():
-        return [w for w in (writer, arrival_w, capture_w) if w is not None]
+        return [w for w in (writer, arrival_w, capture_w, squitter_w) if w is not None]
 
     def commit() -> bool:
         """Flush every writer; mark the pending windows done only if none
@@ -647,11 +653,11 @@ def run_batch(window_dir, *, registration_dir=DEFAULT_REGISTRATION_DIR,
                 writer = factory(table=TABLE, mode=MODE, schema_version=SCHEMA_VERSION,
                                  batch_rows=500, local=True)
                 if sink:
-                    arrival_w, capture_w = (
+                    arrival_w, capture_w, squitter_w = (
                         factory(table=t, mode=SIGMONDB_MODE,
                                 schema_version=sigmondb_rows.SCHEMA_VERSION,
                                 producer=SIGMONDB_PRODUCER, batch_rows=500)
-                        for t in ("arrival", "capture"))
+                        for t in ("arrival", "capture", SQUITTER_TABLE))
                 if any(getattr(w, "is_noop", False) for w in writers()):
                     logger.error("sink writer is a no-op (sink path unwritable): "
                                  "no rows stored, no windows marked done")
@@ -676,10 +682,13 @@ def run_batch(window_dir, *, registration_dir=DEFAULT_REGISTRATION_DIR,
                     continue
             _label(row, hist)
             arrival, cap_row = arrival_of(row, path) if sink else (None, row)
+            shipped = sigmondb_rows.squitter_for(row, reporter) if sink else None
             try:
                 writer.insert([row])
                 if arrival is not None:
                     arrival_w.insert([arrival])
+                if shipped is not None:
+                    squitter_w.insert([shipped])
             except Exception as exc:     # BufferFull under a locked sink, say
                 logger.error("sink insert raised %s: %s; stopping the run",
                              type(exc).__name__, exc)
@@ -689,6 +698,7 @@ def run_batch(window_dir, *, registration_dir=DEFAULT_REGISTRATION_DIR,
             pending.append(path)
             pending_rows.append(cap_row)
             counts["arrivals"] += arrival is not None
+            counts["squitters"] += shipped is not None
             if row.get("label_origin"):
                 lo = counts["label_origins"]
                 lo[row["label_origin"]] = lo.get(row["label_origin"], 0) + 1
