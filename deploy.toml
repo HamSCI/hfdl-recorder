@@ -301,3 +301,27 @@ description  = "HFDL per-band wide IQ channels (one per enabled HFDL<N>)"
 per_instance = true
 parser_file  = "src/hfdl_recorder/sigmond_tui.py"
 parser_attr  = "parse_receiver_channels"
+
+# ---------------------------------------------------------------------------
+# Identity keys (CLIENT-CONTRACT §14.7).  `smd config reconcile` keeps these
+# keys in step with the station identity (site-profile.toml and
+# coordination.toml) after a move or a wizard re-run.  Keep this block the
+# same as sigmond's FALLBACK table in lib/sigmond/client_identity.py.
+# ---------------------------------------------------------------------------
+
+[[contract.identity]]
+file    = "/etc/hfdl-recorder/hfdl-recorder-config.toml"
+restart = ["hfdl-recorder@*.service"]
+[contract.identity.keys]
+"station.station_id"  = { role = "reporter_id", fill = "placeholder" }
+"station.grid_square" = "grid"
+"radiod[*].status"    = "radiod_status"
+
+[[contract.identity]]
+file    = "/etc/hfdl-recorder/{instance}.toml"
+scope   = "instance"
+restart = ["hfdl-recorder@{instance}.service"]
+[contract.identity.keys]
+"station.station_id"  = { role = "reporter_id", fill = "placeholder" }
+"station.grid_square" = "grid"
+"radiod[*].status"    = "radiod_status"
