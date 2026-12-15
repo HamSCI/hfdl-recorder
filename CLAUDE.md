@@ -229,11 +229,15 @@ Sections implemented:
   rows with producer hfdl-recorder and local = 1 go (`storage_expire.py`).
   Each window also writes a non-local `sigmondb.hfdl_squitter` row (same
   fields, `timing/sigmondb_rows.py` `squitter_for`) that hs-uploader ships to
-  wd30 through the `hfdl-sigmondb-squitter` pipeline.  The batch writes that
-  row only when hs-uploader offers the `sigmondb-hfdl-squitter` feature: it
-  asks `hs-uploader capabilities --features` once per run, as sigmond does
-  (`uploader_features.py`); no answer means no row.  `storage expire` also
-  deletes shipped rows still unsent after 7 days, and logs how many.
+  wd30 through the `hfdl-sigmondb-squitter` pipeline.  The batch asks
+  `hs-uploader capabilities --features` once per run, as sigmond does
+  (`uploader_features.py`, 60 s timeout).  When hs-uploader definitely lacks
+  the `sigmondb-hfdl-squitter` feature, the batch writes no such row; when
+  the probe fails, it writes them and logs a WARNING with the cause.
+  `storage expire` deletes shipped rows still unsent after 7 days only when
+  the feature is definitely absent; otherwise it keeps them and warns with
+  their count and oldest age (hold/fill mode or a wd30 outage keeps rows on
+  purpose).
 - Squitter labels read, never written: hf-timestd's T3 shadow minute rows
   (`/var/lib/timestd/t3_shadow`, the T6 anchor) and its authority history
   (`/var/lib/timestd/authority_history.db`, `mode=ro`).  Each row names the

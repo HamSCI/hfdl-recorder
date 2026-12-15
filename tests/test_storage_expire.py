@@ -40,6 +40,19 @@ CREATE INDEX idx_pending_uploads_producer
 
 FAKE_KIT = SimpleNamespace(drop_to_owner=lambda path: None)
 
+ABSENT = frozenset({"sigmondb-tar"})
+PRESENT = frozenset({"sigmondb-tar", "sigmondb-hfdl-squitter"})
+
+
+def _probe(features, cause="", asked=None):
+    from hfdl_recorder.uploader_features import FeatureProbe
+
+    def probe():
+        if asked is not None:
+            asked.append(1)
+        return FeatureProbe(features, cause)
+    return probe
+
 
 def _queued(days_ago: float) -> str:
     # What the writer stores: datetime.now(timezone.utc).isoformat()
@@ -77,6 +90,7 @@ def _expire(db, days=30, **kw):
     kw.setdefault("kit", FAKE_KIT)
     kw.setdefault("now", NOW.timestamp())
     kw.setdefault("pause_s", 0)
+    kw.setdefault("features_probe", _probe(ABSENT))
     max_seconds = kw.pop("max_seconds", 600)
     return se.expire_target(TARGET, days, max_seconds, sink=str(db), **kw)
 
@@ -254,9 +268,10 @@ def test_shipped_constants_match_the_writer():
     assert se.PRODUCER == batch.SIGMONDB_PRODUCER
 
 
-def test_unsent_shipped_rows_past_7_days_go_and_are_counted(tmp_path, caplog):
-    """A row the uploader sent is gone already; one still here past 7 days
-    has no uploader that will ever send it."""
+def test_unsent_shipped_rows_past_7_days_go_when_the_feature_is_absent(tmp_path, caplog):
+    """A row the uploader sent is gone already.  One still here past 7 days,
+    on a station whose hs-uploader definitely lacks the feature, has no
+    uploader that will ever send it."""
     db = _sink(tmp_path, [_shipped(30), _shipped(8), _shipped(6), _shipped(0)])
     with caplog.at_level("WARNING", logger=se.__name__):
         ans = _expire(db, days=30)
@@ -300,6 +315,32 @@ def test_no_stale_shipped_rows_log_nothing(tmp_path, caplog):
     with caplog.at_level("WARNING", logger=se.__name__):
         ans = _expire(db)
     assert ans["stale_shipped_deleted"] == 0 and caplog.messages == []
+
+
+@pytest.mark.parametrize("features,cause", [(PRESENT, ""), (None, "timed out after 60 s")],
+                         ids=["feature-present", "unknown"])
+def test_stale_shipped_rows_stay_unless_the_feature_is_definitely_absent(
+        tmp_path, caplog, features, cause):
+    """With the feature present, an old unsent row is held on purpose (hold
+    or fill mode, a wd30 outage); with the answer unknown, no one can say.
+    Either way the rows stay, and a WARNING gives their count and age."""
+    db = _sink(tmp_path, [_shipped(12.5), _shipped(8), _shipped(1), _own(10)])
+    with caplog.at_level("WARNING", logger=se.__name__):
+        ans = _expire(db, days=7, features_probe=_probe(features, cause))
+    assert ans["deleted"] == 1 and ans["stale_shipped_deleted"] == 0
+    assert ans["stale_shipped_held"] == 2 and ans["complete"] is True
+    assert _left(db) == [_shipped(12.5), _shipped(8), _shipped(1)]
+    (msg,) = caplog.messages
+    assert "2" in msg and "hfdl_squitter" in msg and "12.5 days" in msg
+    if cause:
+        assert cause in msg
+
+
+def test_no_stale_shipped_rows_never_ask_hs_uploader(tmp_path):
+    asked = []
+    db = _sink(tmp_path, [_shipped(1), _own(40)])
+    ans = _expire(db, features_probe=_probe(PRESENT, asked=asked))
+    assert asked == [] and ans["deleted"] == 1 and ans["stale_shipped_held"] == 0
 
 
 def test_the_shipped_pass_is_bounded_in_batches(tmp_path):

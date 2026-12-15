@@ -17,9 +17,9 @@ arrival adds one ``arrival`` row; at the end of the run, one ``capture`` row
 per (frequency, analyser version) covers the windows this run committed.
 Each analysed window also adds one ``hfdl_squitter`` row, found or not: the
 ``squitter_timing`` row in sigmondb form, for wd30.  Those rows are written
-only when this station's hs-uploader offers ``sigmondb-hfdl-squitter``
-(``uploader_features``, asked once per run; unknown counts as no): nothing
-else drains them.  The sink deletes a
+unless this station's hs-uploader definitely lacks ``sigmondb-hfdl-squitter``
+(``uploader_features``, asked once per run): nothing else drains them.  A
+failed probe writes them anyway and warns.  The sink deletes a
 shipped row and never ships a local one, so the local row (kept 7 days, then
 deleted by ``hfdl-recorder storage expire``) and the shipped row are two rows.
 All three go to sink mode ``sigmondb``, schema 1, with ``producer``
@@ -481,15 +481,20 @@ def _error_row(path: Path, exc: Exception) -> dict:
 
 def _squitter_ships() -> bool:
     """Ask hs-uploader once per run whether it ships sigmondb.hfdl_squitter.
-    Without the feature, no uploader drains those rows, so none are written;
-    an unknown answer counts as without."""
+    Definitely not: no rows, since nothing would drain them.  Unknown (the
+    probe failed): write them anyway, with a WARNING naming the cause; a
+    dropped row is lost for good once its window is marked done, while an
+    unsent one is bounded by ``storage expire``."""
     from hfdl_recorder import uploader_features as uf
-    features = uf.hs_uploader_features()
-    if uf.ships_squitter(features):
+    p = uf.probe()
+    if p.squitter == uf.PRESENT:
         return True
-    logger.info("hs-uploader %s %s: no hfdl_squitter rows written this run",
-                "features unknown, so assuming no" if features is None
-                else "does not offer", uf.SQUITTER_FEATURE)
+    if p.squitter == uf.UNKNOWN:
+        logger.warning("cannot tell whether hs-uploader offers %s (%s): writing "
+                       "hfdl_squitter rows anyway", uf.SQUITTER_FEATURE, p.cause)
+        return True
+    logger.info("hs-uploader does not offer %s: no hfdl_squitter rows written "
+                "this run", uf.SQUITTER_FEATURE)
     return False
 
 

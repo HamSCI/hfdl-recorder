@@ -25,8 +25,8 @@ SHIPS = frozenset({"sigmondb-tar", "sigmondb-hfdl-squitter"})
 def _uploader_ships_squitter(monkeypatch):
     """Every test runs against an hs-uploader that ships hfdl_squitter, unless
     it says otherwise; no test ever runs the real probe."""
-    from hfdl_recorder import uploader_features
-    monkeypatch.setattr(uploader_features, "hs_uploader_features", lambda: SHIPS)
+    from hfdl_recorder import uploader_features as uf
+    monkeypatch.setattr(uf, "probe", lambda: uf.FeatureProbe(SHIPS))
 
 
 class FakeWriter:
@@ -594,14 +594,14 @@ def test_every_analysed_window_ships_one_squitter_row(tmp_path):
     assert all(s["reporter_id"] == "AC0G/B4" for s in shipped)
 
 
-def _run_with_features(tmp_path, features, monkeypatch):
-    from hfdl_recorder import uploader_features
+def _run_with_probe(tmp_path, answer, monkeypatch):
+    from hfdl_recorder import uploader_features as uf
     asked = []
 
     def probe():
         asked.append(1)
-        return features
-    monkeypatch.setattr(uploader_features, "hs_uploader_features", probe)
+        return answer
+    monkeypatch.setattr(uf, "probe", probe)
     fac = Factory()
     _window(tmp_path / "win", 0.012, frame=0)
     _window(tmp_path / "win", 0.012, frame=1, x=np.zeros(4000, complex))   # not found
@@ -609,34 +609,60 @@ def _run_with_features(tmp_path, features, monkeypatch):
     return fac, counts, asked
 
 
-@pytest.mark.parametrize("features", [frozenset({"sigmondb-tar"}), frozenset(), None],
-                         ids=["feature-absent", "older-uploader", "unknown"])
-def test_no_shipped_squitter_rows_unless_hs_uploader_ships_them(tmp_path, monkeypatch,
-                                                                 features):
-    """Only an hs-uploader offering sigmondb-hfdl-squitter drains these rows;
-    written for any other, they pile up in pending_uploads for good."""
-    fac, counts, asked = _run_with_features(tmp_path, features, monkeypatch)
-    assert not any(c["table"] == "hfdl_squitter" for c in fac.calls)
-    assert counts["squitters"] == 0 and not counts["stopped"]
+def _assert_others_as_before(fac, counts, tmp_path):
+    assert not counts["stopped"]
     assert len(fac.writer.inserts) == 2                  # local rows as before
     assert len(fac.writers["capture"].inserts) == 1      # other sigmondb rows as before
     assert len(fac.writers["arrival"].inserts) == 1
     assert len(_dones(tmp_path)) == 2
+
+
+@pytest.mark.parametrize("features", [frozenset({"sigmondb-tar"}), frozenset()],
+                         ids=["feature-absent", "older-uploader"])
+def test_no_shipped_squitter_rows_when_hs_uploader_definitely_lacks_the_feature(
+        tmp_path, monkeypatch, features, caplog):
+    """Only an hs-uploader offering sigmondb-hfdl-squitter drains these rows;
+    written for any other, they pile up in pending_uploads."""
+    from hfdl_recorder import uploader_features as uf
+    with caplog.at_level("INFO", logger=batch.__name__):
+        fac, counts, asked = _run_with_probe(tmp_path, uf.FeatureProbe(features),
+                                             monkeypatch)
+    assert not any(c["table"] == "hfdl_squitter" for c in fac.calls)
+    assert counts["squitters"] == 0
+    _assert_others_as_before(fac, counts, tmp_path)
     assert asked == [1]
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+def test_an_unknown_answer_still_ships_and_warns_with_the_cause(tmp_path, monkeypatch,
+                                                              caplog):
+    """A probe that timed out (SCHED_IDLE child) or could not read the venv
+    says nothing about the uploader: the rows ship if it can, and storage
+    expire bounds the cost if it cannot.  Dropping them would lose them for
+    good, since the windows still get marked done."""
+    from hfdl_recorder import uploader_features as uf
+    with caplog.at_level("INFO", logger=batch.__name__):
+        fac, counts, _ = _run_with_probe(
+            tmp_path, uf.FeatureProbe(None, "timed out after 60 s"), monkeypatch)
+    assert len(fac.writers["hfdl_squitter"].inserts) == 2 and counts["squitters"] == 2
+    _assert_others_as_before(fac, counts, tmp_path)
+    warns = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warns) == 1 and "timed out after 60 s" in warns[0]
 
 
 def test_feature_present_ships_as_before_asking_once(tmp_path, monkeypatch):
-    fac, counts, asked = _run_with_features(tmp_path, SHIPS, monkeypatch)
+    from hfdl_recorder import uploader_features as uf
+    fac, counts, asked = _run_with_probe(tmp_path, uf.FeatureProbe(SHIPS), monkeypatch)
     assert len(fac.writers["hfdl_squitter"].inserts) == 2 and counts["squitters"] == 2
     assert asked == [1]                                  # once per run, not per window
 
 
 def test_no_sink_mode_never_asks_hs_uploader(tmp_path, monkeypatch):
-    from hfdl_recorder import uploader_features
+    from hfdl_recorder import uploader_features as uf
 
     def probe():
         raise AssertionError("asked")
-    monkeypatch.setattr(uploader_features, "hs_uploader_features", probe)
+    monkeypatch.setattr(uf, "probe", probe)
     _window(tmp_path / "win", 0.0123)
     batch.run_batch(tmp_path / "win", registration_dir=tmp_path / "reg",
                     sink=False, jsonl_path=tmp_path / "o.jsonl",
