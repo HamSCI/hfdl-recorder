@@ -35,6 +35,17 @@ def _noise():
     return rng.standard_normal(n) + 1j * rng.standard_normal(n)
 
 
+@pytest.fixture(autouse=True)
+def _ample_disk(monkeypatch):
+    """run() refuses to start below 1.5 GB free on --out's disk.  The tests
+    write a few kB under tmp_path, which on the devbox sits on a shared
+    3.9 GB /tmp tmpfs whose free space wanders around that floor; without
+    this, any run() test failed with SystemExit whenever other users' files
+    filled /tmp.  test_space_guard sets its own figure over this one."""
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: types.SimpleNamespace(
+        total=10**13, used=0, free=10**13))
+
+
 @pytest.fixture
 def tree(tmp_path):
     """data/b4/squitters with a clean, an echo and a noise window."""

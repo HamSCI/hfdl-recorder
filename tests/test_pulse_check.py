@@ -1,7 +1,9 @@
 """Pulse check tool (tools/pulse_check.py): roll-off recovery, verdict, read-only."""
 
 import importlib.util
+import shutil
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +14,16 @@ _spec = importlib.util.spec_from_file_location("pulse_check", _TOOL)
 pc = importlib.util.module_from_spec(_spec)
 sys.modules["pulse_check"] = pc
 _spec.loader.exec_module(pc)
+
+
+@pytest.fixture(autouse=True)
+def _ample_disk(monkeypatch):
+    """The tool refuses to start below 1.5 GB free on --out's disk.  The
+    tests write a few kB under tmp_path, which on the devbox sits on a
+    shared 3.9 GB /tmp tmpfs whose free space wanders around that floor;
+    without this, a run test failed whenever other users' files filled /tmp."""
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: types.SimpleNamespace(
+        total=10**13, used=0, free=10**13))
 
 FS = 6000.0
 NOMINAL = 1_793_000_000.0
