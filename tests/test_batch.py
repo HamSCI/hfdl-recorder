@@ -992,6 +992,72 @@ def test_capture_counts_rows_per_label_origin(tmp_path):
     assert c["engineering"]["n_origin:host"] == "1"
 
 
+# ------------------------------------- A0 coast: named as a coast, with its U
+
+def _coast_history(tmp_path, *, u_ns=30_000_000, method="hamsci:internal-oscillator-coast",
+                   clock_state="holdover", since=True):
+    """A tierless coast row as hf-timestd writes it through hamsci_dsp's store."""
+    store_mod = pytest.importorskip("hamsci_dsp.io.authority_snapshot_store")
+    with store_mod.AuthoritySnapshotStore(tmp_path / "authority_history.db") as st:
+        st.insert({"utc_published": _iso(NOMINAL - 45), "schema_version": 1,
+                   "t_level_active": None, "sigma_ns": None,
+                   "rtp_to_utc_offset_ns": -16_180_559,
+                   "time_uncertainty_ns": u_ns, "clock_state": clock_state,
+                   "time_method": method,
+                   "coast_from_tier": "T3" if since else None,
+                   "coast_since_utc": _iso(NOMINAL - 3600) if since else None,
+                   "coast_elapsed_s": 3555.0 if since else None,
+                   "coast_rate_ppm": 2.0 if since else None,
+                   "coast_rate_source": "unmeasured" if since else None})
+
+
+def test_a0_coast_labels_coast_and_carries_its_u_as_one_sigma(tmp_path):
+    """A coast is named as a coast, never "unknown" (a history failure); its
+    U (k = 2) enters label_sigma_ns as the standard uncertainty U / 2, the
+    k = 1 the label block already declares."""
+    fac = Factory()
+    _window(tmp_path / "win", 0.012)
+    _coast_history(tmp_path, u_ns=30_000_001)
+    _, counts = _run(tmp_path, fac, now=NOMINAL + 60)
+    assert counts["awaiting_registration"] == 0
+    (r,) = fac.writer.inserts
+    assert (r["label_origin"], r["label_sigma_ns"]) == ("coast", 15_000_001)
+    assert r["label_tier_utc"] == _iso(NOMINAL - 45)
+    (a,) = fac.writers["arrival"].inserts
+    assert (a["origin"], a["u_epoch_ns"], a["k"]) == ("coast", 15_000_001.0, 1.0)
+    assert a["a_level_provenance"] == "attested"
+    assert counts["label_origins"] == {"coast": 1}
+
+
+def test_a0_coast_without_a_u_still_names_the_coast(tmp_path):
+    fac = Factory()
+    _window(tmp_path / "win", 0.012)
+    _coast_history(tmp_path, u_ns=None)
+    _run(tmp_path, fac, now=NOMINAL + 60)
+    (r,) = fac.writer.inserts
+    assert (r["label_origin"], r["label_sigma_ns"]) == ("coast", None)
+
+
+@pytest.mark.parametrize("kw", [dict(method="hamsci:none"),
+                                dict(clock_state="free-running"),
+                                dict(since=False)])
+def test_a_tierless_row_missing_a_coast_marker_stays_unknown(tmp_path, kw):
+    """All three markers must stand, as hamsci_dsp's AuthoritySnapshot.coasting
+    asks: clock_state holdover, the coast's time_method, and a coast block."""
+    fac = Factory()
+    _window(tmp_path / "win", 0.012)
+    _coast_history(tmp_path, **kw)
+    _, counts = _run(tmp_path, fac, now=NOMINAL + 60)
+    _assert_unknown(fac, counts)
+
+
+def test_the_coast_method_matches_hamsci_dsp():
+    timing = pytest.importorskip("hamsci_dsp.timing")
+    if not hasattr(timing, "A0_COAST_METHOD"):
+        pytest.skip("hamsci-dsp older than 0.19.0")
+    assert batch.A0_COAST_METHOD == timing.A0_COAST_METHOD
+
+
 @pytest.mark.parametrize("extra,expect", [
     ([], batch.DEFAULT_AUTHORITY_DB),
     (["--authority-db", "/x/history.db"], "/x/history.db"),

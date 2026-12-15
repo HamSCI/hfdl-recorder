@@ -56,6 +56,13 @@ corrects a time, it only records the ruler:
   so that row names the ruler, even when the tier changes later inside the
   window.  ``label_tier_utc`` holds the row's ``utc_published``.  ``t6``
   means T6 held the authority but its counter anchor never matched.
+- ``coast``: hf-timestd's offset entered the label while an A0 station
+  coasted on its own oscillator after its last time source failed (hamsci-dsp
+  0.19.0): the history row in force names no tier but carries clock_state
+  ``holdover``, time_method ``hamsci:internal-oscillator-coast`` and a coast
+  block.  ``label_sigma_ns`` holds the coast's U (``time_uncertainty_ns``,
+  k = 2) halved, so it stays a standard uncertainty like a tier's sigma, and
+  grows with the coast.  A coast never names a tier, and never ``unknown``.
 - ``unknown``: the history is missing, unreadable, locked, malformed, or
   holds no row in force; sigma null.  The row still ships, and the first
   failure logs once per run (INFO for a missing file, else WARNING), after
@@ -220,6 +227,12 @@ class Registrations:
 
 
 _TIER = re.compile(r"T[1-6]")
+#: time_method of an A0 coast (hamsci_dsp.timing.A0_COAST_METHOD, 0.19.0): kept
+#: here so the batch reads a coast without needing that hamsci-dsp.
+A0_COAST_METHOD = "hamsci:internal-oscillator-coast"
+#: The history columns that name a coast (hamsci-dsp 0.19.0 store, M3).  An
+#: older history lacks them, and its rows read as before.
+_COAST_COLUMNS = ("time_uncertainty_ns", "clock_state", "time_method", "coast_since_utc")
 
 
 def _iso_z(t: float) -> str:
@@ -240,6 +253,7 @@ class AuthorityHistory:
         self._path = Path(path)
         self._con: Optional[sqlite3.Connection] = None
         self._dead = False
+        self._select: Optional[str] = None
 
     def _fail(self, why: str, level: int = logging.WARNING) -> None:
         if not self._dead:
@@ -253,8 +267,22 @@ class AuthorityHistory:
                 pass
             self._con = None
 
+    def _query(self) -> str:
+        """The SELECT for this history: the coast columns when it has them,
+        NULLs in their place when it predates them."""
+        if self._select is None:
+            have = {r[1] for r in self._con.execute(
+                "PRAGMA table_info(authority_snapshot)").fetchall()}
+            extra = ", ".join(c if c in have else "NULL" for c in _COAST_COLUMNS)
+            self._select = (
+                f"SELECT utc_published, t_level_active, sigma_ns, {extra} "
+                "FROM authority_snapshot WHERE utc_published <= ? "
+                "ORDER BY utc_published DESC LIMIT 1")
+        return self._select
+
     def _row(self, t: float):
-        """(utc_published, t_level_active, sigma_ns) in force at t, or None."""
+        """(utc_published, t_level_active, sigma_ns, time_uncertainty_ns,
+        clock_state, time_method, coast_since_utc) in force at t, or None."""
         if self._dead:
             return None
         try:
@@ -266,28 +294,37 @@ class AuthorityHistory:
                 self._con = sqlite3.connect(
                     f"{self._path.resolve().as_uri()}?mode=ro", uri=True,
                     timeout=AUTHORITY_DB_TIMEOUT_S)
-            return self._con.execute(
-                "SELECT utc_published, t_level_active, sigma_ns FROM authority_snapshot "
-                "WHERE utc_published <= ? ORDER BY utc_published DESC LIMIT 1",
-                (_iso_z(t),)).fetchone()
+            return self._con.execute(self._query(), (_iso_z(t),)).fetchone()
         except (sqlite3.Error, OSError, ValueError) as exc:
             self._fail(f"{type(exc).__name__}: {exc}")
             return None
 
     def at(self, t: float) -> Optional[tuple[str, str, Optional[int]]]:
-        """(utc_published, tier "T1".."T6", sigma_ns or None) of the row in
-        force at t (UTC seconds), or None: no row within HISTORY_MAX_AGE_S,
-        or a row that names no tier or a malformed one."""
+        """(utc_published, tier "T1".."T6" or "coast", sigma_ns or None) of
+        the row in force at t (UTC seconds), or None: no row within
+        HISTORY_MAX_AGE_S, or a row that names no tier or coast, or a
+        malformed one.
+
+        A coast row names no tier; hf-timestd declares it with all three of
+        hamsci_dsp's AuthoritySnapshot.coasting markers: clock_state
+        "holdover", time_method A0_COAST_METHOD and a coast block
+        (coast_since_utc).  Its sigma is the standard uncertainty U / 2 of
+        the row's time_uncertainty_ns (U at k = 2), rounded half up; None
+        when the row gives no usable U."""
         r = self._row(t)
         if r is None:
             return None
-        pub, tier, sigma = r
+        pub, tier, sigma, u_ns, clock_state, method, since = r
         try:
             age = t - datetime.fromisoformat(str(pub).replace("Z", "+00:00")).timestamp()
         except ValueError:
             return None
         if not 0 <= age <= HISTORY_MAX_AGE_S:
             return None
+        if (tier is None and clock_state == "holdover" and method == A0_COAST_METHOD
+                and since is not None):
+            ok = isinstance(u_ns, int) and not isinstance(u_ns, bool) and u_ns >= 0
+            return str(pub), "coast", (u_ns + 1) // 2 if ok else None
         if not isinstance(tier, str) or not _TIER.fullmatch(tier):
             return None
         if sigma is not None and (isinstance(sigma, bool) or not isinstance(sigma, int)):

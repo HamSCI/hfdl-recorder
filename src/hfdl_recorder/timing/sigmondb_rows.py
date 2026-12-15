@@ -14,9 +14,10 @@ Three choices differ from the back-fill on purpose:
   2026-11-14 (Michael: "a station can report squitters as it hears them, reporting the timing
   authority it has at the time") it names the ruler that labelled it: origin is the row's
   label_origin ("t5", "t4", "t3", "t2", "t1", "t6" for a T6 authority whose counter anchor
-  never came, "host" when no authority offset entered the label, "unknown" when the
-  authority history could not say), u_epoch_ns the sigma hf-timestd published for that tier
-  (k 1, a_level_provenance "attested"), or null with no sigma.  A row without label_origin (one
+  never came, "coast" for an A0 station coasting on the offset it last held, "host" when no
+  authority offset entered the label, "unknown" when the authority history could not say),
+  u_epoch_ns the sigma hf-timestd published for that tier, or for a coast its U / 2 (k 1,
+  a_level_provenance "attested"), or null with no sigma.  A row without label_origin (one
   written before then, or the back-fill's) keeps the null block.
 - A T6 counter arrival carries the assumed block: u_epoch_ns 230.0, k 2.0, provenance
   "assumed", origin "t6_anchor".
