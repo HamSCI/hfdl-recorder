@@ -237,6 +237,78 @@ def test_a_locked_sink_answers_incomplete(tmp_path):
     assert len(_left(db)) == 1
 
 
+# ------------------------------------- shipped hfdl_squitter rows nobody drains
+
+
+def _shipped(days_ago: float):
+    return ("sigmondb", "hfdl_squitter", _queued(days_ago), "hfdl-recorder", 0)
+
+
+def test_stale_shipped_default_is_7_days():
+    assert se.STALE_SHIPPED_DAYS == 7
+
+
+def test_shipped_constants_match_the_writer():
+    from hfdl_recorder.timing import batch
+    assert (se.SHIPPED_DB, se.SHIPPED_TABLE) == (batch.SIGMONDB_MODE, batch.SQUITTER_TABLE)
+    assert se.PRODUCER == batch.SIGMONDB_PRODUCER
+
+
+def test_unsent_shipped_rows_past_7_days_go_and_are_counted(tmp_path, caplog):
+    """A row the uploader sent is gone already; one still here past 7 days
+    has no uploader that will ever send it."""
+    db = _sink(tmp_path, [_shipped(30), _shipped(8), _shipped(6), _shipped(0)])
+    with caplog.at_level("WARNING", logger=se.__name__):
+        ans = _expire(db, days=30)
+    assert ans["deleted"] == 0 and ans["stale_shipped_deleted"] == 2
+    assert ans["complete"] is True and ans["refused"] is False
+    assert [r[2] for r in _left(db)] == [_queued(6), _queued(0)]
+    assert any("2" in m and "hfdl_squitter" in m for m in caplog.messages)
+
+
+def test_stale_shipped_age_ignores_the_callers_days(tmp_path):
+    db = _sink(tmp_path, [_shipped(10), _own(10)])
+    ans = _expire(db, days=30)
+    assert ans["deleted"] == 0 and ans["stale_shipped_deleted"] == 1
+    assert _left(db) == [_own(10)]
+
+
+def test_local_rows_unaffected_by_the_shipped_pass(tmp_path):
+    db = _sink(tmp_path, [_own(10), _own(3), _shipped(10), _shipped(3)])
+    ans = _expire(db, days=7)
+    assert ans["deleted"] == 1 and ans["stale_shipped_deleted"] == 1
+    assert _left(db) == [_own(3), _shipped(3)]
+
+
+def test_the_shipped_pass_touches_only_our_unsent_squitter_rows(tmp_path):
+    keep = [
+        ("sigmondb", "hfdl_squitter", _queued(90), "someone-else", 0),
+        ("sigmondb", "hfdl_squitter", _queued(90), "hfdl-recorder", 1),
+        ("sigmondb", "arrival", _queued(90), "hfdl-recorder", 0),
+        ("sigmondb", "capture", _queued(90), "hfdl-recorder", 0),
+        ("sigmondb", "hfdl_probe", _queued(90), "hfdl-recorder", 0),
+        ("sigmondb", "hfdl_squitter", "1 Jan 2020", "hfdl-recorder", 0),
+    ]
+    db = _sink(tmp_path, keep + [_shipped(90)])
+    ans = _expire(db)
+    assert ans["stale_shipped_deleted"] == 1
+    assert _left(db) == keep
+
+
+def test_no_stale_shipped_rows_log_nothing(tmp_path, caplog):
+    db = _sink(tmp_path, [_shipped(1)])
+    with caplog.at_level("WARNING", logger=se.__name__):
+        ans = _expire(db)
+    assert ans["stale_shipped_deleted"] == 0 and caplog.messages == []
+
+
+def test_the_shipped_pass_is_bounded_in_batches(tmp_path):
+    db = _sink(tmp_path, [_shipped(40 + i) for i in range(10)])
+    ans = _expire(db, batch_rows=3)
+    assert ans["stale_shipped_deleted"] == 10 and ans["complete"] is True
+    assert _left(db) == []
+
+
 # ---------------------------------------------------------------- the CLI
 
 

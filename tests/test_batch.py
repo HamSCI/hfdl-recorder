@@ -18,6 +18,17 @@ NOMINAL = 1_793_000_000.0
 REG_DAY = datetime.fromtimestamp(NOMINAL, timezone.utc).strftime("%Y%m%d")
 
 
+SHIPS = frozenset({"sigmondb-tar", "sigmondb-hfdl-squitter"})
+
+
+@pytest.fixture(autouse=True)
+def _uploader_ships_squitter(monkeypatch):
+    """Every test runs against an hs-uploader that ships hfdl_squitter, unless
+    it says otherwise; no test ever runs the real probe."""
+    from hfdl_recorder import uploader_features
+    monkeypatch.setattr(uploader_features, "hs_uploader_features", lambda: SHIPS)
+
+
 class FakeWriter:
     """Buffers until flush, like the real sink writer."""
 
@@ -581,6 +592,55 @@ def test_every_analysed_window_ships_one_squitter_row(tmp_path):
     assert [s["window_file"] for s in shipped] == [r["window_file"] for r in local]
     assert {s["found"] for s in shipped} == {0, 1}
     assert all(s["reporter_id"] == "AC0G/B4" for s in shipped)
+
+
+def _run_with_features(tmp_path, features, monkeypatch):
+    from hfdl_recorder import uploader_features
+    asked = []
+
+    def probe():
+        asked.append(1)
+        return features
+    monkeypatch.setattr(uploader_features, "hs_uploader_features", probe)
+    fac = Factory()
+    _window(tmp_path / "win", 0.012, frame=0)
+    _window(tmp_path / "win", 0.012, frame=1, x=np.zeros(4000, complex))   # not found
+    _, counts = _run(tmp_path, fac, reporter_id="AC0G/B4")
+    return fac, counts, asked
+
+
+@pytest.mark.parametrize("features", [frozenset({"sigmondb-tar"}), frozenset(), None],
+                         ids=["feature-absent", "older-uploader", "unknown"])
+def test_no_shipped_squitter_rows_unless_hs_uploader_ships_them(tmp_path, monkeypatch,
+                                                                 features):
+    """Only an hs-uploader offering sigmondb-hfdl-squitter drains these rows;
+    written for any other, they pile up in pending_uploads for good."""
+    fac, counts, asked = _run_with_features(tmp_path, features, monkeypatch)
+    assert not any(c["table"] == "hfdl_squitter" for c in fac.calls)
+    assert counts["squitters"] == 0 and not counts["stopped"]
+    assert len(fac.writer.inserts) == 2                  # local rows as before
+    assert len(fac.writers["capture"].inserts) == 1      # other sigmondb rows as before
+    assert len(fac.writers["arrival"].inserts) == 1
+    assert len(_dones(tmp_path)) == 2
+    assert asked == [1]
+
+
+def test_feature_present_ships_as_before_asking_once(tmp_path, monkeypatch):
+    fac, counts, asked = _run_with_features(tmp_path, SHIPS, monkeypatch)
+    assert len(fac.writers["hfdl_squitter"].inserts) == 2 and counts["squitters"] == 2
+    assert asked == [1]                                  # once per run, not per window
+
+
+def test_no_sink_mode_never_asks_hs_uploader(tmp_path, monkeypatch):
+    from hfdl_recorder import uploader_features
+
+    def probe():
+        raise AssertionError("asked")
+    monkeypatch.setattr(uploader_features, "hs_uploader_features", probe)
+    _window(tmp_path / "win", 0.0123)
+    batch.run_batch(tmp_path / "win", registration_dir=tmp_path / "reg",
+                    sink=False, jsonl_path=tmp_path / "o.jsonl",
+                    authority_db=tmp_path / "a.db")
 
 
 def test_a_failed_squitter_flush_marks_nothing(tmp_path):

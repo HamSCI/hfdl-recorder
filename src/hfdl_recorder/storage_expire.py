@@ -25,10 +25,20 @@ That text sorts lexically against a cut written "YYYY-MM-DDTHH:MM:SS".  The
 window's own time sits a few days before it at most (windows live 5 days),
 which is small against the retention.  A row whose queued_at does not start in that
 form never goes.
+
+A second pass, a safety net: the batch also writes shipped rows
+(``sigmondb.hfdl_squitter``, ``local`` 0) when hs-uploader offers
+``sigmondb-hfdl-squitter``.  hs-uploader deletes a row once sent, so a shipped
+row still here after ``STALE_SHIPPED_DAYS`` has no uploader that will send
+it: the feature went away, say, or its pipeline never rendered.  This verb
+deletes those too, past a fixed 7 days whatever ``--days`` says, and logs
+how many.  The answer counts them apart, in ``stale_shipped_deleted``;
+``deleted`` stays the local rows of the target sigmond named.
 """
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -41,9 +51,14 @@ TARGET_DB = "hfdl"              # timing/batch.py MODE
 TARGET_TABLE = "squitter_timing"  # timing/batch.py TABLE
 TARGET = f"{TARGET_DB}.{TARGET_TABLE}"
 PRODUCER = "hfdl-recorder"
+SHIPPED_DB = "sigmondb"           # timing/batch.py SIGMONDB_MODE
+SHIPPED_TABLE = "hfdl_squitter"   # timing/batch.py SQUITTER_TABLE
+STALE_SHIPPED_DAYS = 7            # unsent this long: no uploader will send it
 SIGMOND_LIB = "/opt/git/sigmond/sigmond/lib"
 NO_SUCH_TABLE = "no such table"   # the kit's word; sigmond logs it once at INFO
 _ISO_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*"
+
+logger = logging.getLogger(__name__)
 
 
 def load_kit():
@@ -74,9 +89,10 @@ def _find_sink() -> Optional[str]:
 
 
 def _answer(target: str, days: int, deleted: int = 0, complete: bool = False,
-            refused: bool = False, reason: str = "") -> dict:
+            refused: bool = False, reason: str = "", stale_shipped: int = 0) -> dict:
     return {"target": target, "days": days, "deleted": deleted, "unit": "rows",
-            "complete": complete, "refused": refused, "reason": reason}
+            "complete": complete, "refused": refused, "reason": reason,
+            "stale_shipped_deleted": stale_shipped}
 
 
 def _cutoff(now: float, days: int) -> str:
@@ -95,6 +111,19 @@ def _delete_batch(con, cutoff: str, batch_rows: int) -> int:
     return cur.rowcount
 
 
+def _delete_stale_shipped_batch(con, cutoff: str, batch_rows: int) -> int:
+    """Delete at most batch_rows of our own shipped hfdl_squitter rows,
+    still unsent, older than cutoff."""
+    cur = con.execute(
+        "DELETE FROM pending_uploads WHERE id IN ("
+        " SELECT id FROM pending_uploads"
+        " WHERE target_db = ? AND target_table = ? AND producer = ? AND local = 0"
+        "   AND typeof(queued_at) = 'text' AND queued_at GLOB ? AND queued_at < ?"
+        " ORDER BY id LIMIT ?)",
+        (SHIPPED_DB, SHIPPED_TABLE, PRODUCER, _ISO_GLOB, cutoff, int(batch_rows)))
+    return cur.rowcount
+
+
 def _is_locked(exc: sqlite3.OperationalError) -> bool:
     m = str(exc).lower()
     return "locked" in m or "busy" in m
@@ -108,7 +137,8 @@ def expire_target(target: str, days: int, max_seconds: int, *,
                   pause_s: float = 0.05, busy_s: float = 0.25,
                   clock: Callable[[], float] = time.monotonic,
                   sleep: Callable[[float], None] = time.sleep) -> dict:
-    """Delete hfdl-recorder's local squitter_timing rows older than `days`."""
+    """Delete hfdl-recorder's local squitter_timing rows older than `days`,
+    then its shipped hfdl_squitter rows still unsent past STALE_SHIPPED_DAYS."""
     days = int(days)
     if target != TARGET:
         return _answer(target, days, refused=True,
@@ -138,30 +168,49 @@ def expire_target(target: str, days: int, max_seconds: int, *,
         con = sqlite3.connect(uri, uri=True, timeout=busy_s, isolation_level=None)
     except Exception as exc:
         return _answer(target, days, refused=True, reason=str(exc))
-    deleted = 0
-    try:
-        if con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
-                       "AND name = 'pending_uploads'").fetchone() is None:
-            return _answer(target, days, complete=True, reason=NO_SUCH_TABLE)
+    counts = {"local": 0, "shipped": 0}
+
+    def drain(key: str, delete, cut: str) -> Optional[str]:
+        """Delete in batches until none is left (None), or say why not."""
         while True:
             if clock() >= deadline:
-                return _answer(target, days, deleted, reason="deadline")
+                return "deadline"
             for attempt in range(6):
                 try:
-                    n = _delete_batch(con, cutoff, batch_rows)
+                    n = delete(con, cut, batch_rows)
                     break
                 except sqlite3.OperationalError as exc:
                     if not _is_locked(exc):
                         raise
                     if attempt == 5:
-                        return _answer(target, days, deleted, reason="database locked")
+                        return "database locked"
                     sleep(pause_s)
-            deleted += n
+            counts[key] += n
             if n < batch_rows:
-                return _answer(target, days, deleted, complete=True)
+                return None
             sleep(pause_s)          # yield to the writers between batches
+
+    def answer(**kw) -> dict:
+        if counts["shipped"]:
+            logger.warning("expired %d unsent %s.%s rows older than %d days: no "
+                           "hs-uploader sent them", counts["shipped"], SHIPPED_DB,
+                           SHIPPED_TABLE, STALE_SHIPPED_DAYS)
+        return _answer(target, days, counts["local"],
+                       stale_shipped=counts["shipped"], **kw)
+
+    try:
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                       "AND name = 'pending_uploads'").fetchone() is None:
+            return _answer(target, days, complete=True, reason=NO_SUCH_TABLE)
+        why = drain("local", _delete_batch, cutoff)
+        if why is None:
+            why = drain("shipped", _delete_stale_shipped_batch,
+                        _cutoff(t, STALE_SHIPPED_DAYS))
+        if why is not None:
+            return answer(reason=why)
+        return answer(complete=True)
     except Exception as exc:
-        return _answer(target, days, deleted, refused=True, reason=str(exc))
+        return answer(refused=True, reason=str(exc))
     finally:
         con.close()
 
@@ -172,7 +221,7 @@ def add_expire_verb(subparsers) -> None:
     which sigmond reads as "not supported"."""
     storage = subparsers.add_parser("storage", help="storage verbs (contract 17.7)")
     verbs = storage.add_subparsers(dest="storage_cmd")
-    p = verbs.add_parser("expire", help="delete local squitter_timing rows past N days")
+    p = verbs.add_parser("expire", help="delete local squitter_timing rows past N days, and unsent hfdl_squitter rows past 7")
     p.add_argument("--target", required=True)
     p.add_argument("--days", type=int, required=True)
     p.add_argument("--max-seconds", type=int, default=600)

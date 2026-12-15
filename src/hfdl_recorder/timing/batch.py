@@ -16,7 +16,10 @@ wd30 (``timing/sigmondb_rows.py`` maps them).  Each window that gives an
 arrival adds one ``arrival`` row; at the end of the run, one ``capture`` row
 per (frequency, analyser version) covers the windows this run committed.
 Each analysed window also adds one ``hfdl_squitter`` row, found or not: the
-``squitter_timing`` row in sigmondb form, for wd30.  The sink deletes a
+``squitter_timing`` row in sigmondb form, for wd30.  Those rows are written
+only when this station's hs-uploader offers ``sigmondb-hfdl-squitter``
+(``uploader_features``, asked once per run; unknown counts as no): nothing
+else drains them.  The sink deletes a
 shipped row and never ships a local one, so the local row (kept 7 days, then
 deleted by ``hfdl-recorder storage expire``) and the shipped row are two rows.
 All three go to sink mode ``sigmondb``, schema 1, with ``producer``
@@ -476,6 +479,20 @@ def _error_row(path: Path, exc: Exception) -> dict:
     return row
 
 
+def _squitter_ships() -> bool:
+    """Ask hs-uploader once per run whether it ships sigmondb.hfdl_squitter.
+    Without the feature, no uploader drains those rows, so none are written;
+    an unknown answer counts as without."""
+    from hfdl_recorder import uploader_features as uf
+    features = uf.hs_uploader_features()
+    if uf.ships_squitter(features):
+        return True
+    logger.info("hs-uploader %s %s: no hfdl_squitter rows written this run",
+                "features unknown, so assuming no" if features is None
+                else "does not offer", uf.SQUITTER_FEATURE)
+    return False
+
+
 def _default_writer_factory(**kw):
     from sigmond.hamsci_sink import Writer
     return Writer.from_env(**kw)
@@ -690,11 +707,16 @@ def run_batch(window_dir, *, registration_dir=DEFAULT_REGISTRATION_DIR,
                 writer = factory(table=TABLE, mode=MODE, schema_version=SCHEMA_VERSION,
                                  batch_rows=500, local=True)
                 if sink:
-                    arrival_w, capture_w, squitter_w = (
+                    arrival_w, capture_w = (
                         factory(table=t, mode=SIGMONDB_MODE,
                                 schema_version=sigmondb_rows.SCHEMA_VERSION,
                                 producer=SIGMONDB_PRODUCER, batch_rows=500)
-                        for t in ("arrival", "capture", SQUITTER_TABLE))
+                        for t in ("arrival", "capture"))
+                    if _squitter_ships():
+                        squitter_w = factory(
+                            table=SQUITTER_TABLE, mode=SIGMONDB_MODE,
+                            schema_version=sigmondb_rows.SCHEMA_VERSION,
+                            producer=SIGMONDB_PRODUCER, batch_rows=500)
                 if any(getattr(w, "is_noop", False) for w in writers()):
                     logger.error("sink writer is a no-op (sink path unwritable): "
                                  "no rows stored, no windows marked done")
@@ -719,7 +741,8 @@ def run_batch(window_dir, *, registration_dir=DEFAULT_REGISTRATION_DIR,
                     continue
             _label(row, hist)
             arrival, cap_row = arrival_of(row, path) if sink else (None, row)
-            shipped = sigmondb_rows.squitter_for(row, reporter) if sink else None
+            shipped = (sigmondb_rows.squitter_for(row, reporter)
+                       if squitter_w is not None else None)
             try:
                 writer.insert([row])
                 if arrival is not None:
