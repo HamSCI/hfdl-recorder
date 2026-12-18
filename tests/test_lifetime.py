@@ -7,7 +7,7 @@ the default).
 
 Surfaces under test:
   * config: ``[processing] radiod_lifetime_frames`` defaults to 6000,
-    validates non-negative int, sentinel 0 = "no LIFETIME tag".
+    validates non-negative int, sentinel 0 = "explicit LIFETIME 0, never expires".
   * BandPipeline.attach: forwards ``lifetime`` to MultiStream.add_channel
     and returns the SSRC for the daemon to register.
   * keep-alive thread: refreshes every (multi, ssrc) entry at

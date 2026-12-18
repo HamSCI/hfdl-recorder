@@ -66,8 +66,8 @@ class HfdlRecorder:
         self._control = None
         self._running = False
 
-        # radiod LIFETIME tag (ka9q-python ≥3.13.0).  0 = no LIFETIME
-        # tag sent + no keep-alive; >0 = self-destruct after N frames,
+        # radiod LIFETIME tag (ka9q-python ≥3.13.0).  0 = an explicit
+        # LIFETIME 0 (never expires) + no keep-alive; >0 = self-destruct after N frames,
         # refreshed at frames/4 cadence while we're alive.
         proc = config.get("processing", {})
         self._radiod_lifetime_frames: int = int(
@@ -119,12 +119,11 @@ class HfdlRecorder:
                 f"No HFDL bands enabled for radiod {self._radiod_id!r}"
             )
 
-        # `lifetime=None` when configured to 0 — distinguishes "no
-        # LIFETIME tag at all" from "finite N frames".
-        lifetime_arg = (
-            self._radiod_lifetime_frames
-            if self._radiod_lifetime_frames > 0 else None
-        )
+        # Always send an explicit LIFETIME: 0 means "never expires" to
+        # radiod.  Omitting the tag (lifetime=None) would hand the channel
+        # radiod's default for tagless dynamic channels, which ka9q-radio
+        # PR #316 sets to 20 s.  Only a finite lifetime gets a keep-alive.
+        lifetime_arg: int = self._radiod_lifetime_frames
 
         multi_by_group: dict[tuple, object] = {}
 
@@ -189,7 +188,7 @@ class HfdlRecorder:
                 config=self._config,
             )
             ssrc = pipeline.attach(multi, lifetime=lifetime_arg)
-            if lifetime_arg is not None:
+            if lifetime_arg > 0:
                 self._lifetime_entries.append((multi, pipeline))
             self._pipelines.append(pipeline)
             if self._timing_cfg.get("enabled"):

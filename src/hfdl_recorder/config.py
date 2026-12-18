@@ -161,9 +161,9 @@ DEFAULTS: dict[str, Any] = {
         # (~50 Hz at the default 20 ms blocktime, so 6000 ≈ 2 min).  The
         # daemon refreshes lifetime every (frames / 4) seconds while
         # running, so a crashed/killed daemon leaves no residual channels
-        # on radiod within ~2 min.  0 = infinite (no LIFETIME tag, no
-        # keep-alive — radiod owns the channel for its full template
-        # default).
+        # on radiod within ~2 min.  0 = infinite (an explicit LIFETIME 0,
+        # no keep-alive — the channel lives until radiod restarts or
+        # someone removes it).
         "radiod_lifetime_frames": 6000,
     },
     # Squitter timing windows (docs/superpowers/specs/
