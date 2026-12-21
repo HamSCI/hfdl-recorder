@@ -33,6 +33,25 @@ from hfdl_recorder.core.radiod import (
 logger = logging.getLogger(__name__)
 
 
+# Wait before each background retry of a band that radiod never confirmed:
+# 5, 10, 20, 40, then 60 s for ever.
+RETRY_BACKOFF_SEC = (5, 10, 20, 40, 60)
+
+
+def retry_delay_sec(attempt: int) -> float:
+    """Seconds to wait before retry ``attempt`` (0-based); caps at 60 s."""
+    return RETRY_BACKOFF_SEC[min(attempt, len(RETRY_BACKOFF_SEC) - 1)]
+
+
+def _provision_errors() -> tuple:
+    """The errors ensure_channel documents: radiod never confirmed the
+    channel (TimeoutError), bad parameters (ValidationError), or a failed
+    command (CommandError).  One band that raises one of these is skipped
+    and retried; anything else stays fatal."""
+    from ka9q import CommandError, ValidationError
+    return (TimeoutError, ValidationError, CommandError)
+
+
 class HfdlRecorder:
     """Manages all enabled HFDL bands for a single radiod."""
 
@@ -82,6 +101,18 @@ class HfdlRecorder:
         self._timing_thread: threading.Thread | None = None
         self._authority_reader = None
 
+        # Bands whose channel radiod has not confirmed yet; a background
+        # thread retries them (RETRY_BACKOFF_SEC) until each joins.
+        self._bands: list = []
+        self._pending_bands: list = []
+        self._multi_by_group: dict[tuple, object] = {}
+        self._lifetime_arg: int = self._radiod_lifetime_frames
+        self._stop_event = threading.Event()
+        # Waits ``sec``; True means shutdown was asked for.  Tests swap it.
+        self._retry_wait = self._stop_event.wait
+        self._retry_thread: threading.Thread | None = None
+        self._join_lock = threading.Lock()
+
     def run(self) -> None:
         self._running = True
         signal.signal(signal.SIGTERM, self._on_signal)
@@ -93,9 +124,13 @@ class HfdlRecorder:
             self._start_lifetime_keepalive()
             self._start_spool_rotation()
             self._notify_ready()
+            self._start_band_retry()
             self._main_loop()
         except Exception:
             logger.exception("Fatal error in hfdl-recorder")
+            # Re-raise so the process exits non-zero and systemd sees a
+            # failure, not a clean stop.
+            raise
         finally:
             self._shutdown()
 
@@ -103,7 +138,7 @@ class HfdlRecorder:
 
     def _provision(self) -> None:
         """Resolve radiod, ensure_channel per band, group MultiStreams."""
-        from ka9q import MultiStream, RadiodControl
+        from ka9q import RadiodControl
 
         status = resolve_radiod_status(self._radiod)
         logger.info("Connecting to radiod at %s", status)
@@ -123,87 +158,198 @@ class HfdlRecorder:
         # radiod.  Omitting the tag (lifetime=None) would hand the channel
         # radiod's default for tagless dynamic channels, which ka9q-radio
         # PR #316 sets to 20 s.  Only a finite lifetime gets a keep-alive.
-        lifetime_arg: int = self._radiod_lifetime_frames
+        self._lifetime_arg = self._radiod_lifetime_frames
+        self._bands = list(bands)
 
-        multi_by_group: dict[tuple, object] = {}
-
+        # One band that radiod never confirms must not stop the others:
+        # skip it now, retry it in the background (_retry_pending_bands).
         for band in bands:
-            logger.info(
-                "Provisioning %s (center=%d Hz, sr=%d S/s)",
-                band.name, band.center_hz, band.samprate_hz,
-            )
-            info = self._control.ensure_channel(
-                frequency_hz=float(band.center_hz),
-                preset=HFDL_PRESET,
-                sample_rate=band.samprate_hz,
-                agc_enable=0,
-                gain=0.0,
-                encoding=HFDL_ENCODING,
-                lifetime=lifetime_arg,
-            )
-            # Defensive: ensure_channel can return an existing SSRC at
-            # the right (freq, preset, sample_rate) but a stale
-            # encoding.  Observed on bee1 after the 2026-04-27 switch
-            # from HFDL_ENCODING=2 (s16be) → 4 (F32LE): five of seven
-            # bands kept reporting encoding=2 to discover_channels
-            # while the daemon believed it was running f32.  The
-            # consumer (dumphfdl, --sample-format cf32) then read the
-            # s16be bytes as float32 and produced silent garbage.
-            # Force the encoding when ensure_channel's return diverges
-            # from what we asked for, then re-read to confirm.
-            current_enc = getattr(info, "encoding", None)
-            if current_enc is not None and int(current_enc) != HFDL_ENCODING:
-                logger.warning(
-                    "%s: ensure_channel returned ssrc=%d with "
-                    "encoding=%d, expected %d — forcing via "
-                    "set_output_encoding",
-                    band.name, info.ssrc, int(current_enc), HFDL_ENCODING,
-                )
-                try:
-                    self._control.set_output_encoding(
-                        ssrc=info.ssrc, encoding=HFDL_ENCODING,
-                    )
-                except Exception:
-                    logger.exception(
-                        "%s: set_output_encoding(ssrc=%d, %d) failed",
-                        band.name, info.ssrc, HFDL_ENCODING,
-                    )
-            # Widen the "iq" preset's ±5 kHz filter to the whole band
-            # (radiod.band_filter_edges).  attach() hands MultiStream the
-            # same edges, so a channel it re-creates after a radiod restart
-            # keeps them.
-            low_edge, high_edge = band_filter_edges(band.samprate_hz)
-            self._control.set_filter(
-                ssrc=info.ssrc, low_edge=low_edge, high_edge=high_edge,
-            )
-            key = (info.multicast_address, info.port)
-            multi = multi_by_group.get(key)
-            if multi is None:
-                multi = MultiStream(control=self._control)
-                multi_by_group[key] = multi
+            if self._try_provision_band(band) is None:
+                self._pending_bands.append(band)
 
-            pipeline = BandPipeline(
-                band=band,
-                radiod_id=self._radiod_id,
-                config=self._config,
-            )
-            ssrc = pipeline.attach(multi, lifetime=lifetime_arg)
-            if lifetime_arg > 0:
-                self._lifetime_entries.append((multi, pipeline))
-            self._pipelines.append(pipeline)
-            if self._timing_cfg.get("enabled"):
-                try:
-                    self._add_keeper(pipeline, ssrc)
-                except Exception:
-                    logger.exception(
-                        "%s: squitter window keeper not built; decoding "
-                        "unaffected", band.name)
-
-        self._multi_streams = list(multi_by_group.values())
+        self._multi_streams = list(self._multi_by_group.values())
         logger.info(
             "Provisioned %d band(s) across %d multicast group(s) on radiod %s",
             len(self._pipelines), len(self._multi_streams), self._radiod_id,
         )
+        if self._pending_bands:
+            logger.warning(
+                "%d band(s) not provisioned on radiod %s (%s); retrying in "
+                "the background%s",
+                len(self._pending_bands), self._radiod_id,
+                ", ".join(b.name for b in self._pending_bands),
+                "" if self._pipelines else "; no band is up yet",
+            )
+
+    def _try_provision_band(self, band):
+        """Provision one band; on an ensure_channel error log a WARNING
+        naming the band, its frequency and the reason, and return None."""
+        try:
+            return self._provision_band(band)
+        except _provision_errors() as exc:
+            logger.warning(
+                "%s (center=%d Hz): channel not provisioned: %s: %s; "
+                "skipping this band, will retry",
+                band.name, band.center_hz, type(exc).__name__, exc,
+            )
+            return None
+
+    def _provision_band(self, band):
+        """ensure_channel for one band, attach its BandPipeline to the
+        MultiStream for its multicast group.  Returns the pipeline."""
+        from ka9q import MultiStream
+
+        lifetime_arg = self._lifetime_arg
+        logger.info(
+            "Provisioning %s (center=%d Hz, sr=%d S/s)",
+            band.name, band.center_hz, band.samprate_hz,
+        )
+        info = self._control.ensure_channel(
+            frequency_hz=float(band.center_hz),
+            preset=HFDL_PRESET,
+            sample_rate=band.samprate_hz,
+            agc_enable=0,
+            gain=0.0,
+            encoding=HFDL_ENCODING,
+            lifetime=lifetime_arg,
+        )
+        # Defensive: ensure_channel can return an existing SSRC at
+        # the right (freq, preset, sample_rate) but a stale
+        # encoding.  Observed on bee1 after the 2026-04-27 switch
+        # from HFDL_ENCODING=2 (s16be) → 4 (F32LE): five of seven
+        # bands kept reporting encoding=2 to discover_channels
+        # while the daemon believed it was running f32.  The
+        # consumer (dumphfdl, --sample-format cf32) then read the
+        # s16be bytes as float32 and produced silent garbage.
+        # Force the encoding when ensure_channel's return diverges
+        # from what we asked for, then re-read to confirm.
+        current_enc = getattr(info, "encoding", None)
+        if current_enc is not None and int(current_enc) != HFDL_ENCODING:
+            logger.warning(
+                "%s: ensure_channel returned ssrc=%d with "
+                "encoding=%d, expected %d — forcing via "
+                "set_output_encoding",
+                band.name, info.ssrc, int(current_enc), HFDL_ENCODING,
+            )
+            try:
+                self._control.set_output_encoding(
+                    ssrc=info.ssrc, encoding=HFDL_ENCODING,
+                )
+            except Exception:
+                logger.exception(
+                    "%s: set_output_encoding(ssrc=%d, %d) failed",
+                    band.name, info.ssrc, HFDL_ENCODING,
+                )
+        # Widen the "iq" preset's ±5 kHz filter to the whole band
+        # (radiod.band_filter_edges).  attach() hands MultiStream the
+        # same edges, so a channel it re-creates after a radiod restart
+        # keeps them.
+        low_edge, high_edge = band_filter_edges(band.samprate_hz)
+        self._control.set_filter(
+            ssrc=info.ssrc, low_edge=low_edge, high_edge=high_edge,
+        )
+        key = (info.multicast_address, info.port)
+        multi = self._multi_by_group.get(key)
+        new_multi = multi is None
+        if new_multi:
+            multi = MultiStream(control=self._control)
+
+        pipeline = BandPipeline(
+            band=band,
+            radiod_id=self._radiod_id,
+            config=self._config,
+        )
+        ssrc = pipeline.attach(multi, lifetime=lifetime_arg)
+        # Register the group only once a channel is in it: a MultiStream
+        # with no channel refuses to start.
+        if new_multi:
+            self._multi_by_group[key] = multi
+        if lifetime_arg > 0:
+            self._lifetime_entries.append((multi, pipeline))
+        self._pipelines.append(pipeline)
+        if self._timing_cfg.get("enabled"):
+            try:
+                self._add_keeper(pipeline, ssrc)
+            except Exception:
+                logger.exception(
+                    "%s: squitter window keeper not built; decoding "
+                    "unaffected", band.name)
+        return pipeline
+
+    # -- background retry of bands radiod did not confirm --
+
+    def _start_band_retry(self) -> None:
+        if not self._pending_bands:
+            return
+        self._retry_thread = threading.Thread(
+            target=self._retry_pending_bands, daemon=True, name="band-retry")
+        self._retry_thread.start()
+
+    def _retry_pending_bands(self) -> None:
+        """Retry each pending band, waiting 5, 10, 20, 40, then 60 s between
+        rounds, until every band has joined or shutdown is asked for."""
+        attempt = 0
+        while self._running and self._pending_bands:
+            delay = retry_delay_sec(attempt)
+            attempt += 1
+            if self._retry_wait(delay) or not self._running:
+                return
+            still = []
+            for band in self._pending_bands:
+                logger.warning(
+                    "%s (center=%d Hz): retry %d after %ds",
+                    band.name, band.center_hz, attempt, delay,
+                )
+                try:
+                    with self._join_lock:
+                        pipeline = self._try_provision_band(band)
+                        if pipeline is not None:
+                            self._activate_late_band(pipeline)
+                except Exception:
+                    logger.exception(
+                        "%s (center=%d Hz): retry %d failed; will retry",
+                        band.name, band.center_hz, attempt)
+                    pipeline = None
+                if pipeline is None:
+                    still.append(band)
+                else:
+                    logger.info(
+                        "%s (center=%d Hz): channel up on retry %d; band "
+                        "joined", band.name, band.center_hz, attempt)
+            self._pending_bands = still
+
+    def _activate_late_band(self, pipeline: BandPipeline) -> None:
+        """Start what _start would have started for a band that joined
+        after startup: its keeper, pipeline, MultiStream and tailer."""
+        for entry in list(self._keepers):
+            keeper, kp = entry[0], entry[1]
+            if kp is not pipeline:
+                continue
+            try:
+                keeper.start()
+            except Exception:
+                logger.exception("squitter window keeper failed to start; "
+                                 "decoding unaffected")
+                pipeline.set_keeper(None)
+                self._keepers.remove(entry)
+        if self._keepers and self._timing_thread is None:
+            self._timing_thread = threading.Thread(
+                target=self._timing_loop, daemon=True, name="squitter-timing")
+            self._timing_thread.start()
+        try:
+            pipeline.start()
+        except Exception:
+            logger.exception("Failed to start pipeline %s", pipeline.name)
+        for multi in self._multi_by_group.values():
+            if multi not in self._multi_streams:
+                self._multi_streams.append(multi)
+                try:
+                    multi.start()
+                except Exception:
+                    logger.exception("Failed to start MultiStream")
+        self._start_ch_tailers([pipeline])
+        if self._lifetime_entries and self._lifetime_thread is None:
+            self._start_lifetime_keepalive()
 
     # -- squitter timing windows --
 
@@ -345,7 +491,7 @@ class HfdlRecorder:
                 logger.exception("Failed to start MultiStream")
         self._start_ch_tailers()
 
-    def _start_ch_tailers(self) -> None:
+    def _start_ch_tailers(self, pipelines=None) -> None:
         """Start one ChTailer per enabled band — CONTRACT v0.6 §17.
 
         Each tailer watches the per-band JSON spool dumphfdl writes and
@@ -364,7 +510,9 @@ class HfdlRecorder:
                 "no tailers; decoded messages are not staged in the sink "
                 "(Michael 2026-11-13); squitter timing is unaffected")
             return
-        if probe_on and self._pipelines:
+        if pipelines is None:
+            pipelines = self._pipelines
+        if probe_on and pipelines and self._probe is None:
             try:
                 self._probe = ProbeEmitter(self._reporter_id or "")
                 self._probe_thread = threading.Thread(
@@ -396,7 +544,7 @@ class HfdlRecorder:
             ver = "0.1.0"
         proc_version = f"{ver}+{short}" if short else ver
 
-        for pipeline in self._pipelines:
+        for pipeline in pipelines:
             band_name = pipeline.name
             json_path = spool_dir / self._radiod_id / f"{band_name}.json"
             try:
@@ -443,7 +591,8 @@ class HfdlRecorder:
         except (TypeError, ValueError):
             keep = DEFAULT_KEEP_DAYS
         return SpoolRotator(spool_dir / self._radiod_id,
-                            [p.name for p in self._pipelines],
+                            [b.name for b in self._bands]
+                            or [p.name for p in self._pipelines],
                             keep_days=keep)
 
     def _start_spool_rotation(self) -> None:
@@ -565,9 +714,17 @@ class HfdlRecorder:
     def _on_signal(self, signum, frame) -> None:
         logger.info("Received signal %d, shutting down", signum)
         self._running = False
+        self._stop_event.set()
 
     def _shutdown(self) -> None:
         logger.info("Shutting down...")
+        self._running = False
+        self._stop_event.set()
+        # A band joining right now finishes before the teardown below.
+        with self._join_lock:
+            self._shutdown_locked()
+
+    def _shutdown_locked(self) -> None:
         for tailer in self._ch_tailers:
             try:
                 tailer.stop()

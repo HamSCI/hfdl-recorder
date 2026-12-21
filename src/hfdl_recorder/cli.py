@@ -280,7 +280,13 @@ def main():
     elif args.command == "version":
         _handle_version(args)
     elif args.command == "daemon":
-        _handle_daemon(args)
+        try:
+            _handle_daemon(args)
+        except Exception:
+            # A crash must not look like a clean stop to systemd.
+            logging.getLogger("hfdl_recorder.daemon").exception(
+                "hfdl-recorder daemon exited on a fatal error")
+            sys.exit(1)
     elif args.command == "status":
         _handle_status(args)
     elif args.command == "config":

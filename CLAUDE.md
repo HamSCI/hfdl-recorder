@@ -156,6 +156,13 @@ deploy.toml           # Sigmond deploy manifest
 - **Per-band restart isolation** — one bad band restarts only its own
   subprocess pair (exponential backoff, cap 60 s); only repeated failures
   across most bands trigger sd_notify failure → unit restart.
+- **A band radiod never confirms is skipped, not fatal** — when
+  `ensure_channel` times out for one band at startup, the daemon logs a
+  WARNING, brings up the other bands and retries that band in the
+  background (5, 10, 20, 40, then every 60 s). With no band up, it still
+  sends READY=1 and keeps retrying. Before this, one such band killed the
+  daemon; systemd's StartLimit (10 in 300 s) then left every band down.
+  A fatal daemon error exits 1.
 - **Aggregators are opt-in** — `sinks.local_json` defaults true,
   `sinks.airframes_io` defaults false; extra TCP/UDP sinks via the
   `sinks.extra` array.  The feed's station name lives in

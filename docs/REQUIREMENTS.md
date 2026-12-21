@@ -120,6 +120,13 @@ status/inventory, config wizard) · the ka9q-radio HFDL fragment
 - `HFD-F-003` `[CODE]` ✅ SHALL provision channels **once** at startup and treat a
   ka9q stream drop/restore as a no-op (SSRC is stable, derived from freq/preset;
   the slot resumes on restore).
+- `HFD-F-005` `[CODE]` ✅ A band whose channel radiod never confirms
+  (`ensure_channel` raises `TimeoutError`, `ValidationError` or `CommandError`)
+  SHALL NOT stop the others. The daemon logs a WARNING that names the band, its
+  frequency and the reason, skips the band, and retries it in the background
+  after 5, 10, 20, 40, then every 60 s, without end. Each retry logs a WARNING;
+  a band that comes up logs INFO and joins. When no band comes up, the daemon
+  still sends `READY=1`, stays alive and keeps retrying.
 - `HFD-F-004` `[CODE]` ✅ When `radiod_lifetime_frames > 0`, SHALL run a
   LIFETIME keep-alive thread refreshing each channel's lifetime at ~4× safety
   margin; SHALL no-op when 0.
@@ -164,7 +171,8 @@ status/inventory, config wizard) · the ka9q-radio HFDL fragment
 
 ### 6.4 Service profiles & control
 - `HFD-F-030` `[CODE]` ✅ SHALL be `Type=notify`; SHALL `sd_notify(READY=1)` after
-  all band pipelines start and ping `WATCHDOG` (`WatchdogSec=120`).
+  all band pipelines start and ping `WATCHDOG` (`WatchdogSec=120`). A fatal
+  daemon error SHALL exit non-zero, so systemd records a failure.
 - `HFD-F-031` `[CODE]` 🟡 Only repeated dumphfdl failures across most bands SHALL
   escalate to an sd_notify failure → unit restart; a single bad band SHALL NOT
   take the unit down. *(escalation policy present; threshold unverified.)*
