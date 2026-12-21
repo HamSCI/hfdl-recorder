@@ -30,9 +30,13 @@ BANDS = [
 ]
 
 
-def _recorder(tmp_path=None):
+TWELVE = [SimpleNamespace(name=f"B{i}", center_hz=3_000_000 + i * 1_000_000,
+                          samprate_hz=36_000) for i in range(12)]
+
+
+def _recorder(config=None):
     return HfdlRecorder(
-        {"paths": {}, "station": {}, "sinks": {}, "processing": {}},
+        config or {"paths": {}, "station": {}, "sinks": {}, "processing": {}},
         {"status": "host"},
     )
 
@@ -41,30 +45,47 @@ class _Harness:
     """Patches ka9q and BandPipeline; ``failing`` holds the center
     frequencies whose ensure_channel times out."""
 
-    def __init__(self, failing, invalid=()):
+    def __init__(self, failing, invalid=(), bands=BANDS, groups=None):
         self.failing = set(failing)
         self.invalid = set(invalid)
+        # center_hz -> exception raised instead of a ChannelInfo
+        self.raises: dict = {}
+        # center_hz -> multicast address (default 239.1.1.1)
+        self.groups = dict(groups or {})
+        self.on_ensure = None
         self.control = mock.Mock()
         self.control.ensure_channel.side_effect = self._ensure
         self.multi = mock.Mock()
+        self.multis = []
         self.pipelines = []
         self._patches = [
             mock.patch("ka9q.RadiodControl", return_value=self.control),
-            mock.patch("ka9q.MultiStream", return_value=self.multi),
+            mock.patch("ka9q.MultiStream", side_effect=self._multi),
             mock.patch("hfdl_recorder.core.daemon.get_enabled_bands",
-                       return_value=list(BANDS)),
+                       return_value=list(bands)),
             mock.patch("hfdl_recorder.core.daemon.BandPipeline",
                        side_effect=self._pipeline),
         ]
 
+    def _multi(self, **kw):
+        m = self.multi if not self.multis else mock.Mock()
+        self.multis.append(m)
+        return m
+
     def _ensure(self, *, frequency_hz, **kw):
+        if self.on_ensure is not None:
+            self.on_ensure(int(frequency_hz))
+        if int(frequency_hz) in self.raises:
+            raise self.raises[int(frequency_hz)]
         if int(frequency_hz) in self.invalid:
             from ka9q import ValidationError
             raise ValidationError("bad sample rate")
         if int(frequency_hz) in self.failing:
             raise TimeoutError("radiod did not confirm")
         return SimpleNamespace(ssrc=int(frequency_hz) // 1000, encoding=None,
-                               multicast_address="239.1.1.1", port=5004)
+                               multicast_address=self.groups.get(
+                                   int(frequency_hz), "239.1.1.1"),
+                               port=5004)
 
     def _pipeline(self, *, band, radiod_id, config):
         p = mock.Mock()
@@ -88,15 +109,49 @@ class OneBandFailsTests(unittest.TestCase):
 
     def test_other_bands_still_provisioned(self):
         rec = _recorder()
-        with _Harness(failing={11_300_000}), \
+        with _Harness(failing={13_300_000}), \
                 self.assertLogs("hfdl_recorder.core.daemon", "WARNING") as logs:
             rec._provision()
-        self.assertEqual([p.name for p in rec._pipelines], ["8.9", "13.3"])
-        self.assertEqual([b.name for b in rec._pending_bands], ["11.3"])
+        self.assertEqual([p.name for p in rec._pipelines], ["8.9", "11.3"])
+        self.assertEqual([b.name for b in rec._pending_bands], ["13.3"])
         text = "\n".join(logs.output)
-        self.assertIn("11.3", text)
-        self.assertIn("11300000", text)
+        self.assertIn("13.3", text)
+        self.assertIn("13300000", text)
         self.assertIn("radiod did not confirm", text)
+
+    def test_command_error_does_not_defer_later_bands(self):
+        from ka9q import CommandError
+        rec = _recorder()
+        with _Harness(failing=()) as h:
+            h.raises[8_900_000] = CommandError("send failed")
+            rec._provision()
+        self.assertEqual([p.name for p in rec._pipelines], ["11.3", "13.3"])
+        self.assertEqual([b.name for b in rec._pending_bands], ["8.9"])
+
+    def test_after_one_timeout_later_bands_defer_untried(self):
+        rec = _recorder()
+        with _Harness(failing={8_900_000}) as h:
+            rec._provision()
+        tried = [c.kwargs["frequency_hz"]
+                 for c in h.control.ensure_channel.call_args_list]
+        self.assertEqual(tried, [8_900_000.0])
+        self.assertEqual([b.name for b in rec._pending_bands],
+                         ["8.9", "11.3", "13.3"])
+
+    def test_twelve_refused_bands_cost_one_timeout_before_ready(self):
+        rec = _recorder()
+        calls_at_ready = []
+        with _Harness(failing={b.center_hz for b in TWELVE},
+                      bands=TWELVE) as h:
+            rec._notify_ready = lambda: calls_at_ready.append(
+                h.control.ensure_channel.call_count)
+            rec._start_spool_rotation = lambda: None
+            rec._start_band_retry = lambda: None
+            rec._main_loop = lambda: None
+            with mock.patch("signal.signal"):
+                rec.run()
+        self.assertEqual(calls_at_ready, [1])
+        self.assertEqual(len(rec._pending_bands), 12)
 
     def test_all_bands_failing_does_not_raise(self):
         rec = _recorder()
@@ -134,9 +189,11 @@ class BackoffTests(unittest.TestCase):
         joined.start.assert_called_once()
         warnings = [r for r in logs.records
                     if r.levelno == logging.WARNING and "11.3" in r.getMessage()]
-        self.assertGreaterEqual(len(warnings), 5)
+        # One WARNING per failed attempt for the band, no more.
+        self.assertEqual(len(warnings), 5)
         infos = [r for r in logs.records
-                 if r.levelno == logging.INFO and "joined" in r.getMessage()]
+                 if r.levelno == logging.INFO and "joined" in r.getMessage()
+                 and "11.3" in r.getMessage()]
         self.assertEqual(len(infos), 1)
 
     def test_retry_loop_stops_on_shutdown(self):
@@ -146,7 +203,8 @@ class BackoffTests(unittest.TestCase):
             rec._running = True
             rec._retry_wait = lambda sec: True   # stop requested
             rec._retry_pending_bands()
-        self.assertEqual([b.name for b in rec._pending_bands], ["11.3"])
+        # 13.3 was deferred untried after 11.3 timed out.
+        self.assertEqual([b.name for b in rec._pending_bands], ["11.3", "13.3"])
 
 
 class ValidationErrorTests(unittest.TestCase):
@@ -179,7 +237,8 @@ class ValidationErrorTests(unittest.TestCase):
         msg = errors[0].getMessage()
         for part in ("13.3", "13300000", "bad sample rate", "check the config"):
             self.assertIn(part, msg)
-        self.assertFalse(any("13.3" in r.getMessage() for r in logs.records
+        self.assertFalse(any("13.3 (center=" in r.getMessage()
+                             for r in logs.records
                              if r.levelno == logging.WARNING))
 
     def test_every_band_invalid_is_a_config_error(self):
@@ -200,11 +259,177 @@ class ValidationErrorTests(unittest.TestCase):
 
     def test_invalid_plus_timed_out_bands_keep_daemon_up(self):
         rec = _recorder()
-        with _Harness(failing={8_900_000, 11_300_000},
-                      invalid={13_300_000}):
+        with _Harness(failing={11_300_000}, invalid={8_900_000}):
             rec._provision()
-        self.assertEqual([b.name for b in rec._pending_bands], ["8.9", "11.3"])
-        self.assertEqual([b.name for b in rec._failed_bands], ["13.3"])
+        self.assertEqual([b.name for b in rec._pending_bands], ["11.3", "13.3"])
+        self.assertEqual([b.name for b in rec._failed_bands], ["8.9"])
+
+
+def _pending_recorder(h, rec, failing_now=()):
+    """Provision with every band timing out, then let radiod confirm all
+    but ``failing_now``; leave the recorder running."""
+    rec._provision()
+    h.failing = set(failing_now)
+    rec._running = True
+    return rec
+
+
+class RetryRobustnessTests(unittest.TestCase):
+
+    def test_non_ka9q_error_traceback_only_first_time(self):
+        rec = _recorder()
+        waits = []
+        with _Harness(failing={8_900_000}, bands=BANDS[:1]) as h:
+            _pending_recorder(h, rec, failing_now=())
+            h.raises[8_900_000] = OSError("socket gone")
+
+            def fake_wait(sec):
+                waits.append(sec)
+                return len(waits) > 3
+            rec._retry_wait = fake_wait
+            with self.assertLogs("hfdl_recorder.core.daemon", "INFO") as logs:
+                rec._retry_pending_bands()
+        recs = [r for r in logs.records
+                if "8.9" in r.getMessage() and r.levelno >= logging.WARNING]
+        self.assertEqual(len(recs), 3)
+        self.assertTrue(recs[0].exc_info)
+        self.assertTrue(all(not r.exc_info for r in recs[1:]))
+        self.assertTrue(all(r.levelno == logging.WARNING for r in recs[1:]))
+        self.assertTrue(all("socket gone" in r.getMessage() for r in recs))
+
+    def test_stop_during_a_provision_skips_the_next_band(self):
+        rec = _recorder()
+        with _Harness(failing={8_900_000}) as h:
+            _pending_recorder(h, rec, failing_now={8_900_000})
+            tried = []
+
+            def on_ensure(freq):
+                tried.append(freq)
+                if freq == 8_900_000:       # shutdown arrives meanwhile
+                    rec._running = False
+                    rec._stop_event.set()
+            h.on_ensure = on_ensure
+            rec._retry_wait = lambda sec: False
+            rec._retry_pending_bands()
+        self.assertEqual(tried, [8_900_000])
+        self.assertEqual(rec._pipelines, [])
+        self.assertEqual([b.name for b in rec._pending_bands],
+                         ["8.9", "11.3", "13.3"])
+
+    def test_no_provision_once_not_running(self):
+        rec = _recorder()
+        with _Harness(failing={8_900_000}) as h:
+            _pending_recorder(h, rec)
+            before = h.control.ensure_channel.call_count
+            rec._running = False
+            self.assertFalse(rec._retry_band(BANDS[1], 1, 10))
+            self.assertEqual(h.control.ensure_channel.call_count, before)
+
+    def test_shutdown_joins_the_retry_thread(self):
+        rec = _recorder()
+        thread = mock.Mock()
+        rec._retry_thread = thread
+        rec._shutdown()
+        thread.join.assert_called_once_with(timeout=15.0)
+
+    def test_activation_error_rolls_back_then_band_joins_once(self):
+        rec = _recorder()
+        rec._timing_cfg = {"enabled": True}
+        keepers = []
+
+        def build_keeper(pipeline, ssrc):
+            k = mock.Mock()
+            keepers.append(k)
+            return (k, pipeline, mock.Mock())
+        rec._build_keeper = build_keeper
+        rec._timing_loop = lambda: None
+        calls = []
+
+        def tailers(pipelines=None):
+            calls.append(pipelines)
+            if len(calls) == 1:
+                raise RuntimeError("tailer exploded")
+        rec._start_ch_tailers = tailers
+        with _Harness(failing={8_900_000}, bands=BANDS[:1]) as h:
+            _pending_recorder(h, rec)
+            waits = []
+
+            def fake_wait(sec):
+                waits.append(sec)
+                return len(waits) > 2
+            rec._retry_wait = fake_wait
+            with self.assertLogs("hfdl_recorder.core.daemon", "INFO") as logs:
+                rec._retry_pending_bands()
+        self.assertEqual([p.name for p in rec._pipelines], ["8.9"])
+        self.assertEqual(len(rec._keepers), 1)
+        self.assertIs(rec._keepers[0][0], keepers[1])
+        self.assertEqual(rec._pending_bands, [])
+        first, second = h.pipelines
+        first.stop.assert_called_once()
+        keepers[0].stop.assert_called_once()
+        second.stop.assert_not_called()
+        errors = [r for r in logs.records if r.levelno == logging.ERROR]
+        self.assertEqual(len(errors), 1)
+
+    def test_late_keeper_starts_before_others_can_see_it(self):
+        rec = _recorder()
+        rec._timing_cfg = {"enabled": True}
+        rec._timing_loop = lambda: None
+        seen = []
+
+        def build_keeper(pipeline, ssrc):
+            k = mock.Mock()
+            k.start.side_effect = lambda: seen.append(
+                any(e[0] is k for e in rec._keepers))
+            return (k, pipeline, mock.Mock())
+        rec._build_keeper = build_keeper
+        rec._start_ch_tailers = lambda pipelines=None: None
+        with _Harness(failing={8_900_000}, bands=BANDS[:1]) as h:
+            _pending_recorder(h, rec)
+            rec._retry_wait = lambda sec: False
+            rec._retry_pending_bands()
+        self.assertEqual(seen, [False])
+        self.assertEqual(len(rec._keepers), 1)
+
+    def test_late_band_gets_every_startup_resource(self):
+        rec = _recorder({"paths": {}, "station": {}, "sinks": {},
+                         "processing": {"radiod_lifetime_frames": 6000}})
+        rec._timing_cfg = {"enabled": True}
+        rec._timing_loop = lambda: None
+        rec._lifetime_loop = lambda interval: None
+        late_keeper = mock.Mock()
+
+        def build_keeper(pipeline, ssrc):
+            k = late_keeper if pipeline.name == "11.3" else mock.Mock()
+            return (k, pipeline, mock.Mock())
+        rec._build_keeper = build_keeper
+        with _Harness(failing={11_300_000}, bands=BANDS[:2],
+                      groups={11_300_000: "239.2.2.2"}) as h, \
+                mock.patch("hfdl_recorder.core.daemon.ChTailer") as tailer_cls:
+            rec._provision()
+            rec._running = True
+            rec._start()
+            startup_multi = h.multis[0]
+            h.failing.clear()
+            rec._retry_wait = lambda sec: False
+            rec._retry_pending_bands()
+            rotator = rec._build_spool_rotator()
+        late = h.pipelines[-1]
+        self.assertEqual(late.name, "11.3")
+        late_keeper.start.assert_called_once()
+        self.assertIn(late_keeper, [e[0] for e in rec._keepers])
+        self.assertIsNotNone(rec._timing_thread)
+        late.start.assert_called_once()
+        self.assertEqual(len(h.multis), 2)
+        self.assertIsNot(h.multis[1], startup_multi)
+        h.multis[1].start.assert_called_once()
+        self.assertIn(h.multis[1], rec._multi_streams)
+        tailed = [c.kwargs["band_name"] for c in tailer_cls.call_args_list]
+        self.assertEqual(tailed, ["8.9", "11.3"])
+        self.assertIn(late, [p for _m, p in rec._lifetime_entries])
+        self.assertIsNotNone(rec._lifetime_thread)
+        self.assertIn("11.3", rotator.bands)
+        rec._running = False
 
 
 class AllBandsFailTests(unittest.TestCase):

@@ -159,7 +159,9 @@ deploy.toml           # Sigmond deploy manifest
 - **A band radiod never confirms is skipped, not fatal** — when
   `ensure_channel` times out for one band at startup, the daemon logs a
   WARNING, brings up the other bands and retries that band in the
-  background (5, 10, 20, 40, then every 60 s). With no band up, it still
+  background (5, 10, 20, 40, then every 60 s). After that first timeout
+  it defers the bands not yet tried, untried, so startup reaches READY=1
+  within TimeoutStartSec. With no band up, it still
   sends READY=1 and keeps retrying. A ValidationError (the band's own
   parameters are bad) logs one ERROR and fails that band for good; when
   every band fails that way the daemon exits 1. Before this, one such band killed the

@@ -124,7 +124,10 @@ status/inventory, config wizard) · the ka9q-radio HFDL fragment
   (`ensure_channel` raises `TimeoutError` or `CommandError`) SHALL NOT stop the
   others. The daemon logs a WARNING that names the band, its
   frequency and the reason, skips the band, and retries it in the background
-  after 5, 10, 20, 40, then every 60 s, without end. Each retry logs a WARNING;
+  after 5, 10, 20, 40, then every 60 s, without end. After the first timeout
+  at startup, the daemon defers every band it has not yet tried to that retry
+  without trying it, so startup spends at most one band's timeout before
+  `READY=1` (`TimeoutStartSec=60`). Each retry logs a WARNING;
   a band that comes up logs INFO and joins. When no band comes up, the daemon
   still sends `READY=1`, stays alive and keeps retrying. A `ValidationError`
   means the band's own parameters are bad: the daemon logs one ERROR (band,

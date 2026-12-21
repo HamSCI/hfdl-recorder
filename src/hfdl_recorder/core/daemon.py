@@ -53,6 +53,19 @@ def _provision_errors() -> tuple:
     return (TimeoutError, CommandError)
 
 
+class _JoinedBand:
+    """What provisioning one band created; a late band's rollback undoes it."""
+
+    __slots__ = ("pipeline", "multi", "key", "new_multi", "keeper_entry")
+
+    def __init__(self, pipeline, multi, key, new_multi, keeper_entry):
+        self.pipeline = pipeline
+        self.multi = multi
+        self.key = key
+        self.new_multi = new_multi
+        self.keeper_entry = keeper_entry
+
+
 class HfdlRecorder:
     """Manages all enabled HFDL bands for a single radiod."""
 
@@ -116,6 +129,7 @@ class HfdlRecorder:
         self._retry_wait = self._stop_event.wait
         self._retry_thread: threading.Thread | None = None
         self._join_lock = threading.Lock()
+        self._retry_errors_seen: set = set()
 
     def run(self) -> None:
         self._running = True
@@ -167,10 +181,28 @@ class HfdlRecorder:
 
         # One band that radiod never confirms must not stop the others:
         # skip it now, retry it in the background (_retry_pending_bands).
-        for band in bands:
-            if (self._try_provision_band(band) is None
-                    and band not in self._failed_bands):
+        # After the first timeout, defer every band not yet tried without
+        # trying it: each timeout costs seconds (ensure_channel, then
+        # attach's own), and twelve of them would outlast TimeoutStartSec
+        # before READY=1.
+        for i, band in enumerate(bands):
+            joined, exc = self._try_provision_band(band, "will retry")
+            if joined is not None:
+                if joined.keeper_entry is not None:
+                    self._keepers.append(joined.keeper_entry)
+                continue
+            if band not in self._failed_bands:
                 self._pending_bands.append(band)
+            if isinstance(exc, TimeoutError) and i + 1 < len(bands):
+                rest = bands[i + 1:]
+                self._pending_bands.extend(rest)
+                logger.warning(
+                    "radiod %s timed out on %s; deferring %d untried band(s) "
+                    "(%s) to the background retry",
+                    self._radiod_id, band.name, len(rest),
+                    ", ".join(b.name for b in rest),
+                )
+                break
 
         if len(self._failed_bands) == len(bands):
             raise ValueError(
@@ -192,13 +224,15 @@ class HfdlRecorder:
                 "" if self._pipelines else "; no band is up yet",
             )
 
-    def _try_provision_band(self, band):
-        """Provision one band; on an ensure_channel error log a WARNING
-        naming the band, its frequency and the reason, and return None.
-        A ValidationError logs an ERROR once and fails the band for good."""
+    def _try_provision_band(self, band, next_step: str):
+        """Provision one band.  Returns ``(_JoinedBand, None)``, or
+        ``(None, exc)`` after one log line: a WARNING naming the band, its
+        frequency, the reason and ``next_step`` for an ensure_channel error;
+        an ERROR for a ValidationError, which fails the band for good.
+        Any other exception propagates."""
         from ka9q import ValidationError
         try:
-            return self._provision_band(band)
+            return self._provision_band(band), None
         except ValidationError as exc:
             logger.error(
                 "%s (center=%d Hz): channel parameters rejected: %s; this "
@@ -206,18 +240,20 @@ class HfdlRecorder:
                 band.name, band.center_hz, exc,
             )
             self._failed_bands.append(band)
-            return None
+            return None, exc
         except _provision_errors() as exc:
             logger.warning(
-                "%s (center=%d Hz): channel not provisioned: %s: %s; "
-                "skipping this band, will retry",
+                "%s (center=%d Hz): channel not provisioned: %s: %s; %s",
                 band.name, band.center_hz, type(exc).__name__, exc,
+                next_step,
             )
-            return None
+            return None, exc
 
-    def _provision_band(self, band):
+    def _provision_band(self, band) -> "_JoinedBand":
         """ensure_channel for one band, attach its BandPipeline to the
-        MultiStream for its multicast group.  Returns the pipeline."""
+        MultiStream for its multicast group.  The squitter keeper, if any,
+        is built but not registered: the caller registers it (a late band
+        only after the keeper has started)."""
         from ka9q import MultiStream
 
         lifetime_arg = self._lifetime_arg
@@ -288,14 +324,15 @@ class HfdlRecorder:
         if lifetime_arg > 0:
             self._lifetime_entries.append((multi, pipeline))
         self._pipelines.append(pipeline)
+        keeper_entry = None
         if self._timing_cfg.get("enabled"):
             try:
-                self._add_keeper(pipeline, ssrc)
+                keeper_entry = self._build_keeper(pipeline, ssrc)
             except Exception:
                 logger.exception(
                     "%s: squitter window keeper not built; decoding "
                     "unaffected", band.name)
-        return pipeline
+        return _JoinedBand(pipeline, multi, key, new_multi, keeper_entry)
 
     # -- background retry of bands radiod did not confirm --
 
@@ -315,45 +352,74 @@ class HfdlRecorder:
             attempt += 1
             if self._retry_wait(delay) or not self._running:
                 return
+            next_delay = retry_delay_sec(attempt)
+            pending = list(self._pending_bands)
             still = []
-            for band in self._pending_bands:
-                logger.warning(
-                    "%s (center=%d Hz): retry %d after %ds",
-                    band.name, band.center_hz, attempt, delay,
-                )
-                try:
-                    with self._join_lock:
-                        pipeline = self._try_provision_band(band)
-                        if pipeline is not None:
-                            self._activate_late_band(pipeline)
-                except Exception:
-                    logger.exception(
-                        "%s (center=%d Hz): retry %d failed; will retry",
-                        band.name, band.center_hz, attempt)
-                    pipeline = None
-                if pipeline is None:
+            for i, band in enumerate(pending):
+                if self._stop_event.is_set() or not self._running:
+                    still.extend(pending[i:])
+                    break
+                if not self._retry_band(band, attempt, next_delay):
                     if band not in self._failed_bands:
                         still.append(band)
-                else:
-                    logger.info(
-                        "%s (center=%d Hz): channel up on retry %d; band "
-                        "joined", band.name, band.center_hz, attempt)
             self._pending_bands = still
 
-    def _activate_late_band(self, pipeline: BandPipeline) -> None:
-        """Start what _start would have started for a band that joined
-        after startup: its keeper, pipeline, MultiStream and tailer."""
-        for entry in list(self._keepers):
-            keeper, kp = entry[0], entry[1]
-            if kp is not pipeline:
-                continue
+    def _retry_band(self, band, attempt: int, next_delay: float) -> bool:
+        """One retry of one band; True once it has joined.  Holds the join
+        lock so shutdown never tears down under a joining band, and never
+        provisions once shutdown has begun."""
+        next_step = f"retry {attempt} failed; next in {next_delay:g}s"
+        with self._join_lock:
+            if not self._running:
+                return False
             try:
-                keeper.start()
+                joined, _exc = self._try_provision_band(band, next_step)
+            except Exception as exc:
+                self._log_retry_error(band, exc, next_step)
+                return False
+            if joined is None:
+                return False
+            try:
+                self._activate_late_band(joined)
+            except Exception:
+                logger.exception(
+                    "%s (center=%d Hz): channel up but the band failed to "
+                    "start; rolled back, %s", band.name, band.center_hz,
+                    next_step)
+                self._roll_back_band(joined)
+                return False
+        logger.info("%s (center=%d Hz): channel up on retry %d; band joined",
+                    band.name, band.center_hz, attempt)
+        return True
+
+    def _log_retry_error(self, band, exc: Exception, next_step: str) -> None:
+        """A non-ka9q error on retry: the traceback the first time this
+        band hits this error, a one-line WARNING after."""
+        key = (band.name, type(exc).__name__, str(exc))
+        first = key not in self._retry_errors_seen
+        self._retry_errors_seen.add(key)
+        logger.warning(
+            "%s (center=%d Hz): channel not provisioned: %s: %s; %s",
+            band.name, band.center_hz, type(exc).__name__, exc, next_step,
+            exc_info=first,
+        )
+
+    def _activate_late_band(self, joined: "_JoinedBand") -> None:
+        """Start what _start would have started for a band that joined
+        after startup: its keeper, pipeline, MultiStream and tailer.
+        The keeper joins _keepers only once it has started."""
+        pipeline = joined.pipeline
+        entry = joined.keeper_entry
+        if entry is not None:
+            try:
+                entry[0].start()
             except Exception:
                 logger.exception("squitter window keeper failed to start; "
                                  "decoding unaffected")
                 pipeline.set_keeper(None)
-                self._keepers.remove(entry)
+                joined.keeper_entry = None
+            else:
+                self._keepers = self._keepers + [entry]
         if self._keepers and self._timing_thread is None:
             self._timing_thread = threading.Thread(
                 target=self._timing_loop, daemon=True, name="squitter-timing")
@@ -362,21 +428,60 @@ class HfdlRecorder:
             pipeline.start()
         except Exception:
             logger.exception("Failed to start pipeline %s", pipeline.name)
-        for multi in self._multi_by_group.values():
-            if multi not in self._multi_streams:
-                self._multi_streams.append(multi)
-                try:
-                    multi.start()
-                except Exception:
-                    logger.exception("Failed to start MultiStream")
+        if joined.new_multi and joined.multi not in self._multi_streams:
+            self._multi_streams.append(joined.multi)
+            try:
+                joined.multi.start()
+            except Exception:
+                logger.exception("Failed to start MultiStream")
         self._start_ch_tailers([pipeline])
         if self._lifetime_entries and self._lifetime_thread is None:
             self._start_lifetime_keepalive()
 
+    def _roll_back_band(self, joined: "_JoinedBand") -> None:
+        """Undo a late band whose activation failed, so its next retry
+        starts clean and the band never runs twice."""
+        pipeline = joined.pipeline
+
+        def quietly(fn, what):
+            try:
+                fn()
+            except Exception:
+                logger.debug("rollback %s: %s failed", pipeline.name, what,
+                             exc_info=True)
+
+        entry = joined.keeper_entry
+        if entry is not None:
+            quietly(entry[0].stop, "keeper stop")
+            self._keepers = [e for e in self._keepers if e is not entry]
+        for tailer in [t for t in self._ch_tailers
+                       if getattr(t, "_band_name", None) == pipeline.name]:
+            quietly(tailer.stop, "tailer stop")
+            self._ch_tailers.remove(tailer)
+        quietly(pipeline.stop, "pipeline stop")
+        self._pipelines = [p for p in self._pipelines if p is not pipeline]
+        self._lifetime_entries = [e for e in self._lifetime_entries
+                                  if e[1] is not pipeline]
+        multi = joined.multi
+        if joined.new_multi:
+            quietly(multi.stop, "MultiStream stop")
+            if self._multi_by_group.get(joined.key) is multi:
+                del self._multi_by_group[joined.key]
+            self._multi_streams = [m for m in self._multi_streams
+                                   if m is not multi]
+        else:
+            quietly(lambda: multi.prune_frequency(
+                float(pipeline.band.center_hz)), "slot prune")
+
     # -- squitter timing windows --
 
     def _add_keeper(self, pipeline: BandPipeline, ssrc: int) -> None:
+        """Build this band's WindowKeeper and register it in _keepers."""
+        self._keepers.append(self._build_keeper(pipeline, ssrc))
+
+    def _build_keeper(self, pipeline: BandPipeline, ssrc: int) -> tuple:
         """Build one WindowKeeper for this band and hand it to the pipeline.
+        Returns its ``(keeper, pipeline, counter)`` entry, unregistered.
 
         Both labels come from the band channel's own status replies,
         gathered off the sample path: a passive listen first, then polls only
@@ -425,9 +530,9 @@ class HfdlRecorder:
             tier_fn=tier_fn,
         )
         pipeline.set_keeper(keeper)
-        self._keepers.append((keeper, pipeline, counter))
         logger.info("%s: squitter windows on (ssrc=%d, dir=%s)",
                     band.name, ssrc, keeper.out_dir)
+        return (keeper, pipeline, counter)
 
     def _note_squitter(self, frame: dict) -> None:
         # A squitter heard on one band announces frequencies on all of them.
@@ -745,6 +850,11 @@ class HfdlRecorder:
         # A band joining right now finishes before the teardown below.
         with self._join_lock:
             self._shutdown_locked()
+        # Released: a retry waiting on the lock sees _running False and
+        # returns.  Wait for it, so nothing provisions after teardown.
+        thread = self._retry_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=15.0)
 
     def _shutdown_locked(self) -> None:
         for tailer in self._ch_tailers:
