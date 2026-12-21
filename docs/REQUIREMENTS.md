@@ -121,12 +121,16 @@ status/inventory, config wizard) · the ka9q-radio HFDL fragment
   ka9q stream drop/restore as a no-op (SSRC is stable, derived from freq/preset;
   the slot resumes on restore).
 - `HFD-F-005` `[CODE]` ✅ A band whose channel radiod never confirms
-  (`ensure_channel` raises `TimeoutError`, `ValidationError` or `CommandError`)
-  SHALL NOT stop the others. The daemon logs a WARNING that names the band, its
+  (`ensure_channel` raises `TimeoutError` or `CommandError`) SHALL NOT stop the
+  others. The daemon logs a WARNING that names the band, its
   frequency and the reason, skips the band, and retries it in the background
   after 5, 10, 20, 40, then every 60 s, without end. Each retry logs a WARNING;
   a band that comes up logs INFO and joins. When no band comes up, the daemon
-  still sends `READY=1`, stays alive and keeps retrying.
+  still sends `READY=1`, stays alive and keeps retrying. A `ValidationError`
+  means the band's own parameters are bad: the daemon logs one ERROR (band,
+  frequency, reason, "check the config") and never retries that band. When
+  every enabled band fails this way, the daemon exits 1, as it does with no
+  band enabled.
 - `HFD-F-004` `[CODE]` ✅ When `radiod_lifetime_frames > 0`, SHALL run a
   LIFETIME keep-alive thread refreshing each channel's lifetime at ~4× safety
   margin; SHALL no-op when 0.

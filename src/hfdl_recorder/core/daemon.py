@@ -44,12 +44,13 @@ def retry_delay_sec(attempt: int) -> float:
 
 
 def _provision_errors() -> tuple:
-    """The errors ensure_channel documents: radiod never confirmed the
-    channel (TimeoutError), bad parameters (ValidationError), or a failed
-    command (CommandError).  One band that raises one of these is skipped
-    and retried; anything else stays fatal."""
-    from ka9q import CommandError, ValidationError
-    return (TimeoutError, ValidationError, CommandError)
+    """The errors ensure_channel documents that a retry can cure: radiod
+    never confirmed the channel (TimeoutError) or a command failed
+    (CommandError).  A band that raises one is skipped and retried.  A
+    ValidationError (the band's own parameters are bad) fails the band for
+    good; anything else stays fatal."""
+    from ka9q import CommandError
+    return (TimeoutError, CommandError)
 
 
 class HfdlRecorder:
@@ -105,6 +106,9 @@ class HfdlRecorder:
         # thread retries them (RETRY_BACKOFF_SEC) until each joins.
         self._bands: list = []
         self._pending_bands: list = []
+        # Bands ensure_channel refused with a ValidationError: their own
+        # parameters are bad, so no retry can bring them up.
+        self._failed_bands: list = []
         self._multi_by_group: dict[tuple, object] = {}
         self._lifetime_arg: int = self._radiod_lifetime_frames
         self._stop_event = threading.Event()
@@ -164,8 +168,15 @@ class HfdlRecorder:
         # One band that radiod never confirms must not stop the others:
         # skip it now, retry it in the background (_retry_pending_bands).
         for band in bands:
-            if self._try_provision_band(band) is None:
+            if (self._try_provision_band(band) is None
+                    and band not in self._failed_bands):
                 self._pending_bands.append(band)
+
+        if len(self._failed_bands) == len(bands):
+            raise ValueError(
+                f"Every enabled HFDL band on radiod {self._radiod_id!r} has "
+                f"invalid parameters; check the config"
+            )
 
         self._multi_streams = list(self._multi_by_group.values())
         logger.info(
@@ -183,9 +194,19 @@ class HfdlRecorder:
 
     def _try_provision_band(self, band):
         """Provision one band; on an ensure_channel error log a WARNING
-        naming the band, its frequency and the reason, and return None."""
+        naming the band, its frequency and the reason, and return None.
+        A ValidationError logs an ERROR once and fails the band for good."""
+        from ka9q import ValidationError
         try:
             return self._provision_band(band)
+        except ValidationError as exc:
+            logger.error(
+                "%s (center=%d Hz): channel parameters rejected: %s; this "
+                "band stays down and is not retried; check the config",
+                band.name, band.center_hz, exc,
+            )
+            self._failed_bands.append(band)
+            return None
         except _provision_errors() as exc:
             logger.warning(
                 "%s (center=%d Hz): channel not provisioned: %s: %s; "
@@ -311,7 +332,8 @@ class HfdlRecorder:
                         band.name, band.center_hz, attempt)
                     pipeline = None
                 if pipeline is None:
-                    still.append(band)
+                    if band not in self._failed_bands:
+                        still.append(band)
                 else:
                     logger.info(
                         "%s (center=%d Hz): channel up on retry %d; band "

@@ -41,8 +41,9 @@ class _Harness:
     """Patches ka9q and BandPipeline; ``failing`` holds the center
     frequencies whose ensure_channel times out."""
 
-    def __init__(self, failing):
+    def __init__(self, failing, invalid=()):
         self.failing = set(failing)
+        self.invalid = set(invalid)
         self.control = mock.Mock()
         self.control.ensure_channel.side_effect = self._ensure
         self.multi = mock.Mock()
@@ -57,6 +58,9 @@ class _Harness:
         ]
 
     def _ensure(self, *, frequency_hz, **kw):
+        if int(frequency_hz) in self.invalid:
+            from ka9q import ValidationError
+            raise ValidationError("bad sample rate")
         if int(frequency_hz) in self.failing:
             raise TimeoutError("radiod did not confirm")
         return SimpleNamespace(ssrc=int(frequency_hz) // 1000, encoding=None,
@@ -143,6 +147,64 @@ class BackoffTests(unittest.TestCase):
             rec._retry_wait = lambda sec: True   # stop requested
             rec._retry_pending_bands()
         self.assertEqual([b.name for b in rec._pending_bands], ["11.3"])
+
+
+class ValidationErrorTests(unittest.TestCase):
+    """A ValidationError means the band's own parameters are bad; a retry
+    can never succeed, so the band fails for good and is never retried."""
+
+    def test_invalid_band_logs_error_once_and_is_never_retried(self):
+        rec = _recorder()
+        waits = []
+        with _Harness(failing={11_300_000}, invalid={13_300_000}) as h:
+            with self.assertLogs("hfdl_recorder.core.daemon", "INFO") as logs:
+                rec._provision()
+                rec._running = True
+
+                def fake_wait(sec):
+                    waits.append(sec)
+                    if len(waits) == 3:
+                        h.failing.clear()
+                    return len(waits) > 10   # bound the loop if it never ends
+                rec._retry_wait = fake_wait
+                rec._retry_pending_bands()
+        self.assertEqual([p.name for p in rec._pipelines], ["8.9", "11.3"])
+        self.assertEqual([b.name for b in rec._failed_bands], ["13.3"])
+        self.assertEqual(rec._pending_bands, [])
+        tried = [c.kwargs["frequency_hz"]
+                 for c in h.control.ensure_channel.call_args_list]
+        self.assertEqual(tried.count(13_300_000.0), 1)
+        errors = [r for r in logs.records if r.levelno == logging.ERROR]
+        self.assertEqual(len(errors), 1)
+        msg = errors[0].getMessage()
+        for part in ("13.3", "13300000", "bad sample rate", "check the config"):
+            self.assertIn(part, msg)
+        self.assertFalse(any("13.3" in r.getMessage() for r in logs.records
+                             if r.levelno == logging.WARNING))
+
+    def test_every_band_invalid_is_a_config_error(self):
+        rec = _recorder()
+        with _Harness(failing=(), invalid={b.center_hz for b in BANDS}), \
+                self.assertRaises(ValueError):
+            rec._provision()
+
+    def test_every_band_invalid_exits_nonzero_from_run(self):
+        rec = _recorder()
+        rec._main_loop = lambda: None
+        rec._start_band_retry = lambda: None
+        rec._notify_ready = lambda: None
+        rec._start_spool_rotation = lambda: None
+        with _Harness(failing=(), invalid={b.center_hz for b in BANDS}), \
+                mock.patch("signal.signal"), self.assertRaises(ValueError):
+            rec.run()
+
+    def test_invalid_plus_timed_out_bands_keep_daemon_up(self):
+        rec = _recorder()
+        with _Harness(failing={8_900_000, 11_300_000},
+                      invalid={13_300_000}):
+            rec._provision()
+        self.assertEqual([b.name for b in rec._pending_bands], ["8.9", "11.3"])
+        self.assertEqual([b.name for b in rec._failed_bands], ["13.3"])
 
 
 class AllBandsFailTests(unittest.TestCase):

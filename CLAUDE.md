@@ -160,7 +160,9 @@ deploy.toml           # Sigmond deploy manifest
   `ensure_channel` times out for one band at startup, the daemon logs a
   WARNING, brings up the other bands and retries that band in the
   background (5, 10, 20, 40, then every 60 s). With no band up, it still
-  sends READY=1 and keeps retrying. Before this, one such band killed the
+  sends READY=1 and keeps retrying. A ValidationError (the band's own
+  parameters are bad) logs one ERROR and fails that band for good; when
+  every band fails that way the daemon exits 1. Before this, one such band killed the
   daemon; systemd's StartLimit (10 in 300 s) then left every band down.
   A fatal daemon error exits 1.
 - **Aggregators are opt-in** — `sinks.local_json` defaults true,
