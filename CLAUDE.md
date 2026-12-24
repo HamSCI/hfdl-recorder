@@ -67,7 +67,7 @@ the whole suite.
 ```
 radiod (ka9q-radio)
   │  per-band IQ multicast (one group per HFDL band; usually all on hfdl.local)
-  │  preset=iq, samprate=band-specific, encoding=F32LE
+  │  preset=iq, samprate=band-specific, encoding=F16LE
   ▼
 hfdl-recorder daemon (one per radiod, = one systemd instance)
   │
@@ -85,11 +85,14 @@ hfdl-recorder daemon (one per radiod, = one systemd instance)
        not stage decoded messages in the sink (Michael 2026-11-13)
 ```
 
-The daemon requests `F32LE` IQ from radiod (`encoding=4`) even though the
-radiod HFDL fragment declares the bands as `s16be`: ka9q-python's IQ
-payload parser hard-codes float32 LE, so a distinct `(freq, sample_rate,
-encoding)` tuple is provisioned on demand. See `core/radiod.py` for the
-rationale.
+The daemon requests `F16LE` IQ from radiod (`encoding=6`) by default;
+`HFDL_IQ_ENCODING=f32` asks for `F32LE` (`encoding=4`) instead. The radiod
+HFDL fragment declares the bands as `s16be`, so a distinct `(freq,
+sample_rate, encoding)` tuple, with its own SSRC, is provisioned on demand.
+F16 halves the RTP packets the receive thread handles; ka9q-python still
+delivers complex64, so dumphfdl's CF32 input does not change. On AC0G-B4
+(2026-12-24) F16 cost no decodes against an F32 control station. See
+`iq_encoding_from_env` in `core/radiod.py`.
 
 ## Project Structure
 

@@ -24,10 +24,12 @@ HFDL_PRESET = "iq"
 
 
 def iq_encoding_from_env(env=None) -> int:
-    """The IQ encoding to ask radiod for: F32LE, or F16LE when
-    HFDL_IQ_ENCODING=f16.
+    """The IQ encoding to ask radiod for: F16LE, or F32LE when
+    HFDL_IQ_ENCODING=f32.
 
-    F32 stays the default.  F16 halves the bytes per sample and so the RTP
+    F16 has been the default since v3.101.  On AC0G-B4 (2026-12-24) F16 cost
+    no decodes against an F32 control station and cut the receive thread
+    from 0.46 to 0.31 cores.  F16 halves the bytes per sample and so the RTP
     packets per second, which the receive thread pays for one by one (py-spy
     on AC0G-B4, 2026-12-24: the kernel receive call took 42 % of the thread).
     float16 keeps 11 significant bits relative to each sample's own size, so
@@ -42,12 +44,12 @@ def iq_encoding_from_env(env=None) -> int:
     from ka9q.types import Encoding
     env = os.environ if env is None else env
     raw = str(env.get("HFDL_IQ_ENCODING", "")).strip().lower()
-    if raw in ("", "f32"):
-        return Encoding.F32LE
-    if raw == "f16":
+    if raw in ("", "f16"):
         return Encoding.F16LE
-    logger.warning("HFDL_IQ_ENCODING=%r is not f32 or f16; using f32", raw)
-    return Encoding.F32LE
+    if raw == "f32":
+        return Encoding.F32LE
+    logger.warning("HFDL_IQ_ENCODING=%r is not f16 or f32; using f16", raw)
+    return Encoding.F16LE
 
 
 HFDL_ENCODING = iq_encoding_from_env()

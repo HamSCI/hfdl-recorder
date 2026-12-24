@@ -90,10 +90,11 @@ status/inventory, config wizard) · the ka9q-radio HFDL fragment
   by `scripts/build-dumphfdl.sh`); its absence is a hard `validate` failure. This
   external, non-pip-installable C dependency is the load-bearing constraint of
   the whole component.
-- `HFD-C-003` `[CODE]` ✅ The daemon SHALL request `F32LE` IQ (`encoding=4`) from
-  radiod even though the HFDL fragment declares `s16be`, because ka9q-python's
-  IQ payload parser hard-codes float32 LE; a distinct `(freq, sample_rate,
-  encoding)` tuple is provisioned on demand (`core/radiod.py`).
+- `HFD-C-003` `[CODE]` ✅ The daemon SHALL request `F16LE` IQ (`encoding=6`) from
+  radiod by default, and `F32LE` (`encoding=4`) when `HFDL_IQ_ENCODING=f32`,
+  even though the HFDL fragment declares `s16be`; a distinct `(freq,
+  sample_rate, encoding)` tuple is provisioned on demand
+  (`iq_encoding_from_env` in `core/radiod.py`).
 - `HFD-C-004` `[CODE]` ✅ Python is in the IQ data path but only as a thin
   float32→CF32 forwarder (numpy view+cast); per-band rate ≤ ~1.1 MB/s on the
   widest band (HFDL5 @ 277.2 kS/s). The GIL releases on socket recv and
@@ -111,7 +112,7 @@ status/inventory, config wizard) · the ka9q-radio HFDL fragment
 
 ### 6.1 Acquisition (per band)
 - `HFD-F-001` `[DOC]` ✅ SHALL register one ka9q-python `MultiStream` channel per
-  enabled band (`preset=iq`, band-specific `samprate`, `F32LE`) against the
+  enabled band (`preset=iq`, band-specific `samprate`, `F16LE` by default) against the
   resolved radiod, grouped onto a single `MultiStream` per radiod.
 - `HFD-F-002` `[CODE]` ✅ SHALL forward delivered float32 IQ to that band's
   `dumphfdl` stdin as interleaved CF32, zeroing NaN/Inf samples
@@ -226,7 +227,7 @@ status/inventory, config wizard) · the ka9q-radio HFDL fragment
 ## 8. External interfaces
 
 ### 8.1 Inputs
-- radiod per-band wide-IQ via ka9q-python (`F32LE`, band-specific samprate),
+- radiod per-band wide-IQ via ka9q-python (`F16LE` by default, band-specific samprate),
   default 7 enabled bands → 7 channels: HFDL5/6/8/10/11/13/21 (centers
   5587000, 6622000, 8902500, 10061500, 11287000, 13310000, 21964000 Hz).
 - `/etc/hfdl-recorder/hfdl-recorder-config.toml` (or per-instance

@@ -43,7 +43,7 @@ known**.
    antenna)
       │                                                                                  │
       │  per-band I/Q multicast (one Real-time Transport Protocol (RTP) group per HFDL   │
-      │  band — typically all on hfdl.local; F32LE complex I/Q at the band's native      │
+      │  band — typically all on hfdl.local; F16LE complex I/Q at the band's native      │
       │  samprate)                                                                       │
       │                                                                                  │
       ├── HFDL21 @ 21964 kHz, 80 kS/s ───────► MultiStream ──► float32→CF32 ──► stdin ──►│ dumphfdl
