@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import os
 import signal
+import sys
 import threading
 import time
 from typing import Optional
@@ -25,9 +26,11 @@ from hfdl_recorder.core.ch_tailer import ChTailer
 from hfdl_recorder.probe.emitter import ProbeEmitter
 from hfdl_recorder.core.spool_rotation import DEFAULT_KEEP_DAYS, SpoolRotator
 from hfdl_recorder.core.radiod import (
+    F16_NO_SAMPLES_FALLBACK_SEC,
     HFDL_ENCODING,
     HFDL_PRESET,
     band_filter_edges,
+    f16_fallback_due,
 )
 
 logger = logging.getLogger(__name__)
@@ -98,6 +101,8 @@ class HfdlRecorder:
         self._probe_thread: Optional[threading.Thread] = None
         self._control = None
         self._running = False
+        self._bands_started_mono = 0.0
+        self._reexec_f32 = False
 
         # radiod LIFETIME tag (ka9q-python ≥3.13.0).  0 = an explicit
         # LIFETIME 0 (never expires) + no keep-alive; >0 = self-destruct after N frames,
@@ -139,6 +144,7 @@ class HfdlRecorder:
         try:
             self._provision()
             self._start()
+            self._bands_started_mono = time.monotonic()
             self._start_lifetime_keepalive()
             self._start_spool_rotation()
             self._notify_ready()
@@ -151,6 +157,44 @@ class HfdlRecorder:
             raise
         finally:
             self._shutdown()
+        if self._reexec_f32:
+            self._exec_with_f32()
+
+    def _check_f16_fallback(self) -> None:
+        """Ask once per main-loop pass whether radiod is silently failing
+        F16 (see radiod.F16_NO_SAMPLES_FALLBACK_SEC); if so, stop and let
+        run() re-execute this process with HFDL_IQ_ENCODING=f32."""
+        if self._reexec_f32 or not self._bands_started_mono:
+            return
+        if not f16_fallback_due(
+            HFDL_ENCODING, self._bands_started_mono, time.monotonic(),
+            [p.last_sample_mono for p in self._pipelines],
+        ):
+            return
+        logger.error(
+            "F16 IQ asked for, but none of %d bands has had a sample in %.0f s: "
+            "radiod was likely built without float16 (x86 gcc < 12, e.g. "
+            "Ubuntu 22.04) and queues F16 output without sending it, which "
+            "grows radiod until the OOM killer stops it.  Restarting "
+            "hfdl-recorder with HFDL_IQ_ENCODING=f32; set it in the unit to "
+            "skip this wait.",
+            len(self._pipelines), F16_NO_SAMPLES_FALLBACK_SEC,
+        )
+        self._reexec_f32 = True
+        self._running = False
+        self._stop_event.set()
+
+    def _exec_with_f32(self) -> None:
+        env = dict(os.environ)
+        env["HFDL_IQ_ENCODING"] = "f32"
+        argv = [sys.executable] + list(getattr(sys, "orig_argv", [sys.executable] + sys.argv)[1:])
+        logger.info("re-executing with HFDL_IQ_ENCODING=f32: %s", argv)
+        for handler in logging.getLogger().handlers:
+            try:
+                handler.flush()
+            except Exception:
+                pass
+        os.execve(sys.executable, argv, env)
 
     # -- provisioning --
 
@@ -837,6 +881,7 @@ class HfdlRecorder:
         while self._running:
             time.sleep(min(pet_interval, 5.0))
             self._pet_watchdog()
+            self._check_f16_fallback()
 
     def _on_signal(self, signum, frame) -> None:
         logger.info("Received signal %d, shutting down", signum)

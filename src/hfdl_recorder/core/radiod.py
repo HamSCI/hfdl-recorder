@@ -54,6 +54,34 @@ def iq_encoding_from_env(env=None) -> int:
 
 HFDL_ENCODING = iq_encoding_from_env()
 
+# radiod accepts an F16 request even when it was built without float16
+# (ka9q-radio misc.h enables F16 only if the compiler has _Float16, which
+# x86 gcc gained in version 12, so every Ubuntu 22.04 / gcc 11 build lacks
+# it).  Such a radiod sends nothing for the channel and queues its output
+# for ever: on KJ6MKI (2026-12-26) radiod grew 8.7 MB/s and the kernel OOM
+# killer took it every ~17 minutes.  So when F16 was asked for and no band
+# has had a single sample this long after start, hfdl-recorder falls back
+# to F32 (core/daemon.py re-runs itself with HFDL_IQ_ENCODING=f32).  The
+# abandoned F16 channels expire in radiod after their LIFETIME.
+F16_NO_SAMPLES_FALLBACK_SEC = 90.0
+
+
+def f16_fallback_due(encoding: int, started_mono: float, now_mono: float,
+                     last_sample_monos, grace_sec: float = F16_NO_SAMPLES_FALLBACK_SEC) -> bool:
+    """True when hfdl-recorder should give up on F16 and re-run with F32:
+    F16 was asked for, at least one band is provisioned, ``grace_sec`` has
+    passed since the bands started, and not one band has had a sample
+    (a band's last-sample time is 0.0 until its first sample)."""
+    from ka9q.types import Encoding
+    if int(encoding) != int(Encoding.F16LE):
+        return False
+    monos = list(last_sample_monos)
+    if not monos:
+        return False
+    if now_mono - started_mono < grace_sec:
+        return False
+    return not any(m > 0.0 for m in monos)
+
 # The "iq" preset's default channel filter is ±5 kHz — sized for narrowband
 # audio, not an HFDL band.  Left there, radiod resamples a 10 kHz slice of
 # spectrum up to the band samprate and ground stations outside ±5 kHz of

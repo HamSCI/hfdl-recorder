@@ -156,6 +156,11 @@ class BandPipeline:
             return False
         return time.monotonic() - self._last_sample_mono <= self.POLL_SAMPLE_AGE_SEC
 
+    @property
+    def last_sample_mono(self) -> float:
+        """time.monotonic() of this band's latest sample; 0.0 before the first."""
+        return self._last_sample_mono
+
     def start(self) -> None:
         """Open the per-band log and launch the supervisor thread."""
         log_dir = Path(self._paths.get("log_dir", "/var/log/hfdl-recorder"))

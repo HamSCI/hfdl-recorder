@@ -28,3 +28,78 @@ def test_f32_on_request(value):
 def test_an_unknown_value_falls_back_to_f16_and_says_so(caplog):
     assert iq_encoding_from_env({"HFDL_IQ_ENCODING": "s16"}) == Encoding.F16LE
     assert "HFDL_IQ_ENCODING" in caplog.text
+
+
+# --- F16 fallback: a radiod built without float16 sends nothing for F16 ---
+
+from hfdl_recorder.core.radiod import F16_NO_SAMPLES_FALLBACK_SEC, f16_fallback_due
+
+
+def test_fallback_when_f16_and_no_band_has_a_sample_after_the_grace():
+    assert f16_fallback_due(Encoding.F16LE, 100.0, 100.0 + F16_NO_SAMPLES_FALLBACK_SEC, [0.0, 0.0, 0.0])
+
+
+def test_no_fallback_inside_the_grace():
+    assert not f16_fallback_due(Encoding.F16LE, 100.0, 100.0 + F16_NO_SAMPLES_FALLBACK_SEC - 1, [0.0, 0.0])
+
+
+def test_no_fallback_once_any_band_has_a_sample():
+    assert not f16_fallback_due(Encoding.F16LE, 100.0, 1000.0, [0.0, 512.3, 0.0])
+
+
+def test_no_fallback_when_already_f32():
+    assert not f16_fallback_due(Encoding.F32LE, 100.0, 1000.0, [0.0, 0.0])
+
+
+def test_no_fallback_with_no_band_provisioned():
+    assert not f16_fallback_due(Encoding.F16LE, 100.0, 1000.0, [])
+
+
+class _Pipe:
+    def __init__(self, mono):
+        self.last_sample_mono = mono
+
+
+
+def test_daemon_stops_and_marks_reexec_when_f16_is_silent(monkeypatch, caplog):
+    import threading
+    from hfdl_recorder.core import daemon as d
+    cls = next(v for k, v in vars(d).items() if isinstance(v, type) and hasattr(v, "_check_f16_fallback"))
+    obj = cls.__new__(cls)
+    obj._reexec_f32 = False
+    obj._running = True
+    obj._stop_event = threading.Event()
+    obj._bands_started_mono = 10.0
+    obj._pipelines = [_Pipe(0.0), _Pipe(0.0)]
+    monkeypatch.setattr(d, "HFDL_ENCODING", Encoding.F16LE)
+    monkeypatch.setattr(d.time, "monotonic", lambda: 10.0 + F16_NO_SAMPLES_FALLBACK_SEC + 1)
+    obj._check_f16_fallback()
+    assert obj._reexec_f32 and not obj._running and obj._stop_event.is_set()
+    assert "HFDL_IQ_ENCODING=f32" in caplog.text
+
+
+def test_daemon_keeps_running_when_a_band_has_samples(monkeypatch):
+    import threading
+    from hfdl_recorder.core import daemon as d
+    cls = next(v for k, v in vars(d).items() if isinstance(v, type) and hasattr(v, "_check_f16_fallback"))
+    obj = cls.__new__(cls)
+    obj._reexec_f32 = False
+    obj._running = True
+    obj._stop_event = threading.Event()
+    obj._bands_started_mono = 10.0
+    obj._pipelines = [_Pipe(0.0), _Pipe(55.0)]
+    monkeypatch.setattr(d, "HFDL_ENCODING", Encoding.F16LE)
+    monkeypatch.setattr(d.time, "monotonic", lambda: 10.0 + F16_NO_SAMPLES_FALLBACK_SEC + 1)
+    obj._check_f16_fallback()
+    assert not obj._reexec_f32 and obj._running
+
+
+def test_exec_with_f32_sets_the_env_and_reexecs(monkeypatch):
+    from hfdl_recorder.core import daemon as d
+    cls = next(v for k, v in vars(d).items() if isinstance(v, type) and hasattr(v, "_exec_with_f32"))
+    seen = {}
+    monkeypatch.setattr(d.os, "execve", lambda path, argv, env: seen.update(path=path, argv=argv, env=env))
+    monkeypatch.setattr(d.sys, "orig_argv", ["/usr/bin/python3", "-m", "hfdl_recorder", "daemon"], raising=False)
+    cls._exec_with_f32(cls.__new__(cls))
+    assert seen["env"]["HFDL_IQ_ENCODING"] == "f32"
+    assert seen["argv"][1:] == ["-m", "hfdl_recorder", "daemon"]
