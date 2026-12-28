@@ -351,3 +351,14 @@ def test_build_argv_airframes_station_id_ignored_with_feed_off():
     argv = BandPipeline(band=HFDL_BANDS["HFDL5"], radiod_id="rx888",
                         config=cfg).build_argv()
     assert argv[argv.index("--station-id") + 1] == "TEST-1"
+
+
+def test_f32_iq_to_cf32_copies_only_a_bad_batch():
+    good = np.array([0.5 - 0.25j, 1e30 + 0j], dtype=np.complex64)   # its square overflows
+    blob = _f32_iq_to_cf32(good)
+    assert bytes(blob) == good.tobytes()
+    plain = np.array([0.5 - 0.25j, 1.0 + 0j], dtype=np.complex64)
+    assert np.shares_memory(np.frombuffer(_f32_iq_to_cf32(plain), np.uint8), plain)
+    bad = np.array([complex(np.nan, 1.0)], dtype=np.complex64)
+    _f32_iq_to_cf32(bad)
+    assert np.isnan(bad[0].real)        # the caller's samples are left alone

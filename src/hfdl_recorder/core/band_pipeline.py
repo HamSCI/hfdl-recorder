@@ -400,7 +400,7 @@ class BandPipeline:
         logger.info("%s: ka9q-radio stream restored", self._band.name)
 
 
-def _f32_iq_to_cf32(samples) -> bytes:
+def _f32_iq_to_cf32(samples) -> memoryview:
     """Convert float32 IQ → CF32 bytes (interleaved float32 LE I/Q pairs).
 
     dumphfdl's CF32 input is identical in layout to numpy ``complex64``:
@@ -415,5 +415,8 @@ def _f32_iq_to_cf32(samples) -> bytes:
         flat = arr.astype(np.complex64).view(np.float32)
     else:
         flat = arr.astype(np.float32, copy=False).ravel()
-    flat = np.nan_to_num(flat, nan=0.0, posinf=0.0, neginf=0.0)
-    return np.ascontiguousarray(flat).tobytes()
+    flat = np.ascontiguousarray(flat)
+    # A finite sum proves every sample finite; only a bad batch pays for a copy.
+    if not np.isfinite(np.dot(flat, flat)):
+        flat = np.nan_to_num(flat, nan=0.0, posinf=0.0, neginf=0.0)
+    return memoryview(flat).cast("B")
