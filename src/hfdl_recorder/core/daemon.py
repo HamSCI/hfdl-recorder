@@ -31,6 +31,7 @@ from hfdl_recorder.core.radiod import (
     HFDL_PRESET,
     band_filter_edges,
     f16_fallback_due,
+    f16_refused,
 )
 
 logger = logging.getLogger(__name__)
@@ -161,10 +162,18 @@ class HfdlRecorder:
             self._exec_with_f32()
 
     def _check_f16_fallback(self) -> None:
-        """Ask once per main-loop pass whether radiod is silently failing
-        F16 (see radiod.F16_NO_SAMPLES_FALLBACK_SEC); if so, stop and let
-        run() re-execute this process with HFDL_IQ_ENCODING=f32."""
+        """Ask once per main-loop pass whether radiod has refused F16, or is
+        silently failing it (see radiod.F16_NO_SAMPLES_FALLBACK_SEC); if so,
+        stop and let run() re-execute this process with HFDL_IQ_ENCODING=f32."""
         if self._reexec_f32 or not self._bands_started_mono:
+            return
+        if f16_refused(HFDL_ENCODING, [p.granted_encoding for p in self._pipelines]):
+            logger.error(
+                "F16 IQ asked for, but radiod's status reports another encoding: "
+                "radiod was likely built without float16 (x86 gcc < 12, e.g. "
+                "Ubuntu 22.04).  Restarting hfdl-recorder with "
+                "HFDL_IQ_ENCODING=f32; set it in the unit to skip this.")
+            self._stop_for_f32()
             return
         if not f16_fallback_due(
             HFDL_ENCODING, self._bands_started_mono, time.monotonic(),
@@ -180,6 +189,9 @@ class HfdlRecorder:
             "skip this wait.",
             len(self._pipelines), F16_NO_SAMPLES_FALLBACK_SEC,
         )
+        self._stop_for_f32()
+
+    def _stop_for_f32(self) -> None:
         self._reexec_f32 = True
         self._running = False
         self._stop_event.set()
