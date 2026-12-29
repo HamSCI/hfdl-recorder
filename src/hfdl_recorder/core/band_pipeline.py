@@ -74,6 +74,9 @@ class BandPipeline:
         # replies must match; band.center_hz until a ChannelInfo says.
         self._channel_freq_hz: float = float(band.center_hz)
         self._chain_delay_ns: int | None = None
+        # The encoding radiod's status reports for the channel, which is not
+        # always the one asked for; None until a ChannelInfo says.
+        self._granted_encoding: int | None = None
         self._dropped = False
         self._last_sample_mono = 0.0
 
@@ -126,6 +129,10 @@ class BandPipeline:
         return self._ssrc
 
     @property
+    def granted_encoding(self) -> int | None:
+        return self._granted_encoding
+
+    @property
     def channel_freq_hz(self) -> float:
         return self._channel_freq_hz
 
@@ -138,6 +145,9 @@ class BandPipeline:
     def _note_channel_freq(self, info) -> None:
         cd = getattr(info, "chain_delay_correction_ns", None)
         self._chain_delay_ns = cd if isinstance(cd, int) and not isinstance(cd, bool) else None
+        enc = getattr(info, "encoding", None)
+        if isinstance(enc, int) and not isinstance(enc, bool) and enc > 0:
+            self._granted_encoding = enc
         f = getattr(info, "frequency", None)
         # 0, None or anything not a number: radiod did not say.
         if isinstance(f, (int, float)) and not isinstance(f, bool) and f > 0:

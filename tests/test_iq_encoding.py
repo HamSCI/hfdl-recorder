@@ -56,8 +56,9 @@ def test_no_fallback_with_no_band_provisioned():
 
 
 class _Pipe:
-    def __init__(self, mono):
+    def __init__(self, mono, granted=None):
         self.last_sample_mono = mono
+        self.granted_encoding = granted
 
 
 
@@ -92,6 +93,40 @@ def test_daemon_keeps_running_when_a_band_has_samples(monkeypatch):
     monkeypatch.setattr(d.time, "monotonic", lambda: 10.0 + F16_NO_SAMPLES_FALLBACK_SEC + 1)
     obj._check_f16_fallback()
     assert not obj._reexec_f32 and obj._running
+
+
+def test_f16_refused():
+    from hfdl_recorder.core.radiod import f16_refused
+    assert f16_refused(Encoding.F16LE, [Encoding.F16LE, Encoding.S16BE])
+    assert not f16_refused(Encoding.F16LE, [Encoding.F16LE, None])
+    assert not f16_refused(Encoding.F32LE, [Encoding.S16BE])
+
+
+def test_daemon_falls_back_at_once_when_radiod_refuses_f16(monkeypatch, caplog):
+    """Samples arrive, as S16, so the no-samples test never fires."""
+    import threading
+    from hfdl_recorder.core import daemon as d
+    obj = d.HfdlRecorder.__new__(d.HfdlRecorder)
+    obj._reexec_f32 = False
+    obj._running = True
+    obj._stop_event = threading.Event()
+    obj._bands_started_mono = 10.0
+    obj._pipelines = [_Pipe(10.5, Encoding.S16BE)]
+    monkeypatch.setattr(d, "HFDL_ENCODING", Encoding.F16LE)
+    monkeypatch.setattr(d.time, "monotonic", lambda: 11.0)
+    obj._check_f16_fallback()
+    assert obj._reexec_f32 and not obj._running and obj._stop_event.is_set()
+
+
+def test_pipeline_notes_the_granted_encoding():
+    from types import SimpleNamespace
+    from hfdl_recorder.core.band_pipeline import BandPipeline
+    p = BandPipeline.__new__(BandPipeline)
+    p._granted_encoding = None
+    p._note_channel_freq(SimpleNamespace(encoding=0, frequency=None))
+    assert p.granted_encoding is None
+    p._note_channel_freq(SimpleNamespace(encoding=Encoding.S16BE, frequency=None))
+    assert p.granted_encoding == Encoding.S16BE
 
 
 def test_exec_with_f32_sets_the_env_and_reexecs(monkeypatch):

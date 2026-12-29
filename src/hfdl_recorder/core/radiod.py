@@ -54,10 +54,16 @@ def iq_encoding_from_env(env=None) -> int:
 
 HFDL_ENCODING = iq_encoding_from_env()
 
-# radiod accepts an F16 request even when it was built without float16
-# (ka9q-radio misc.h enables F16 only if the compiler has _Float16, which
-# x86 gcc gained in version 12, so every Ubuntu 22.04 / gcc 11 build lacks
-# it).  Such a radiod sends nothing for the channel and queues its output
+# A radiod built without float16 (ka9q-radio misc.h enables F16 only if the
+# compiler has _Float16, which x86 gcc gained in version 12, so every Ubuntu
+# 22.04 / gcc 11 build lacks it) cannot send F16, and never says so.
+#
+# From ka9q-radio be0a85dc (2026-12-28) it ignores the request.  The channel
+# keeps the preset's encoding, S16 for "iq", and samples arrive, but with the
+# weak-signal precision F16 was chosen to keep gone.  Only the encoding in the
+# channel's status shows it: f16_refused().
+#
+# Before that it accepts the request and sends nothing for the channel and queues its output
 # for ever: on KJ6MKI (2026-12-26) radiod grew 8.7 MB/s and the kernel OOM
 # killer took it every ~17 minutes.  So when F16 was asked for and no band
 # has had a single sample this long after start, hfdl-recorder falls back
@@ -81,6 +87,16 @@ def f16_fallback_due(encoding: int, started_mono: float, now_mono: float,
     if now_mono - started_mono < grace_sec:
         return False
     return not any(m > 0.0 for m in monos)
+
+
+def f16_refused(encoding: int, granted_encodings) -> bool:
+    """True when F16 was asked for and radiod's status reports another
+    encoding for a band (None: that band's status has not said yet)."""
+    from ka9q.types import Encoding
+    if int(encoding) != int(Encoding.F16LE):
+        return False
+    return any(g is not None and int(g) != int(encoding) for g in granted_encodings)
+
 
 # The "iq" preset's default channel filter is ±5 kHz — sized for narrowband
 # audio, not an HFDL band.  Left there, radiod resamples a 10 kHz slice of
